@@ -981,7 +981,47 @@ elif page == 'Nuova spesa':
         except Exception as exc:
             st.error(f'Impossibile salvare la spesa: {exc}')
         else:
-            st.success('Spesa salvata.')
+            st.success('Spesa salvata. Gli abbonamenti periodici saranno rinnovati alle scadenze successive.')
+            st.rerun()
+
+    st.divider()
+    st.subheader('Gestione abbonamenti automatici')
+    st.caption('Le spese con periodicita mensile, trimestrale, semestrale o annuale vengono '
+               'registrate automaticamente quando apri il programma, alla scadenza. '
+               'Non vengono addebitati mesi futuri.')
+    if subscription_error:
+        st.warning('Le impostazioni delle ricorrenze non sono disponibili finche non viene risolto l’errore mostrato in alto.')
+    elif not subscriptions:
+        st.info('Non ci sono ancora abbonamenti ricorrenti. Registra una spesa con periodicita diversa da Una tantum.')
+    else:
+        for subscription in subscriptions:
+            sid = int(subscription['id'])
+            title = f"{subscription['servizio']} · {subscription['periodicita']} · {fmt_eur(subscription['importo'])}"
+            with st.expander(title, expanded=False):
+                st.caption(f"Prima scadenza registrata: {subscription['anchor_date']}. "
+                           "Le modifiche non cambiano i costi gia contabilizzati.")
+                with st.form(f"subscription_form_{sid}"):
+                    col_amount, col_active = st.columns(2)
+                    with col_amount:
+                        future_amount = st.number_input(
+                            'Importo delle prossime scadenze (€)', min_value=0.0,
+                            value=float(subscription['importo']), step=1.0,
+                            key=f"subscription_amount_{sid}"
+                        )
+                    with col_active:
+                        future_active = st.checkbox(
+                            'Abbonamento attivo', value=bool(subscription.get('active', True)),
+                            key=f"subscription_active_{sid}"
+                        )
+                    submit_sub = st.form_submit_button('Salva impostazioni abbonamento')
+                if submit_sub:
+                    try:
+                        save_subscription(subscription, future_amount, future_active, _sb_select, _sb_update)
+                    except Exception as exc:
+                        st.error(f"Impossibile aggiornare l'abbonamento: {exc}")
+                    else:
+                        st.success('Impostazioni salvate. Le nuove regole valgono per i prossimi rinnovi.')
+                        st.rerun()
 
 elif page == 'Storico':
     st.markdown('''<div class="app-header"><div class="app-eyebrow">ARCHIVIO</div><div class="app-header-title">Storico</div><div class="app-header-sub">Consulta, modifica o elimina le registrazioni salvate.</div></div>''', unsafe_allow_html=True)
