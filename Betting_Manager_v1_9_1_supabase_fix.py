@@ -741,6 +741,8 @@ elif page == 'Nuova giocata':
     st.caption('Singola: un evento. Multipla: inserisci separatamente le due selezioni; nello storico resta una sola giocata.')
 
     tipo = st.radio('Tipo giocata', ['Multipla','Singola'], horizontal=True, key='new_bet_type')
+    strategy = st.selectbox('Strategia', STRATEGIES, key='new_bet_strategy',
+                            help='Anche le vecchie giocate possono essere classificate dallo Storico.')
 
     c1, c2 = st.columns([1,1])
     with c1:
@@ -755,6 +757,8 @@ elif page == 'Nuova giocata':
             evento_1 = st.text_input('Scommessa', placeholder='Es. Inter - Roma · Over 2.5', key='single_event')
         with s2:
             quota_1 = st.number_input('Quota', min_value=1.00, value=1.70, step=0.01, key='single_odds')
+        leg_1 = st.selectbox('Esito della selezione', LEG_RESULTS, key='single_leg_result')
+        leg_2 = 'Non registrato'
         evento_2 = ''
         quota_2 = 0.0
         odds = float(quota_1)
@@ -767,6 +771,8 @@ elif page == 'Nuova giocata':
         with a2:
             quota_1 = st.number_input('Quota 1', min_value=1.00, value=1.30, step=0.01, key='multi_odds_1')
 
+        leg_1 = st.selectbox('Esito prima selezione', LEG_RESULTS, key='multi_leg_1')
+
         st.markdown('### Seconda scommessa')
         b1, b2 = st.columns([3,1])
         with b1:
@@ -774,6 +780,7 @@ elif page == 'Nuova giocata':
         with b2:
             quota_2 = st.number_input('Quota 2', min_value=1.00, value=1.30, step=0.01, key='multi_odds_2')
 
+        leg_2 = st.selectbox('Esito seconda selezione', LEG_RESULTS, key='multi_leg_2')
         odds = float(quota_1) * float(quota_2)
         desc_parts = [x.strip() for x in [evento_1, evento_2] if x.strip()]
         desc = ' + '.join(desc_parts)
@@ -809,15 +816,19 @@ elif page == 'Nuova giocata':
             st.error('Inserisci tutte le scommesse prima di salvare.')
         else:
             row = {
-                'id': next_id(bets), 'data': pd.Timestamp(d), 'descrizione': desc,
+                'data': pd.Timestamp(d), 'descrizione': desc,
                 'tipo': tipo, 'quota': float(odds), 'stake': float(stake), 'esito': result,
-                'ritorno': float(preview_ret), 'profitto': float(preview_profit), 'note': note.strip(),
+                'ritorno': float(preview_ret), 'profitto': float(preview_profit),
+                'note': pack_bet_note(note.strip(), strategy, leg_1, leg_2),
                 'evento_1': evento_1.strip(), 'quota_1': float(quota_1),
                 'evento_2': evento_2.strip(), 'quota_2': float(quota_2)
             }
-            bets = pd.concat([bets, pd.DataFrame([row])], ignore_index=True)
-            save_bets(bets)
-            st.success(f'Giocata salvata. Quota {odds:.2f} · Profitto {fmt_eur(preview_profit)}')
+            try:
+                _sb_insert('giocate', _bet_payload(row))
+            except Exception as exc:
+                st.error(f'Impossibile salvare la giocata: {exc}')
+            else:
+                st.success(f'Giocata salvata. Quota {odds:.2f} · Profitto {fmt_eur(preview_profit)}')
 
 elif page == 'Nuova spesa':
     st.markdown('''<div class="app-header"><div class="app-eyebrow">COSTI</div><div class="app-header-title">Nuova spesa / abbonamento</div><div class="app-header-sub">Registra i costi collegati all’attività betting.</div></div>''', unsafe_allow_html=True)
@@ -834,10 +845,13 @@ elif page == 'Nuova spesa':
             note = st.text_input('Note', placeholder='Facoltative')
         submitted = st.form_submit_button('Salva spesa', type='primary', use_container_width=True)
     if submitted:
-        row = {'id':next_id(costs),'data':pd.Timestamp(d),'servizio':servizio.strip(),'categoria':categoria,'importo':float(importo),'periodicita':periodicita,'note':note.strip()}
-        costs = pd.concat([costs, pd.DataFrame([row])], ignore_index=True)
-        save_costs(costs)
-        st.success('Spesa salvata.')
+        row = {'data':pd.Timestamp(d),'servizio':servizio.strip(),'categoria':categoria,'importo':float(importo),'periodicita':periodicita,'note':note.strip()}
+        try:
+            _sb_insert('spese', _cost_payload(row))
+        except Exception as exc:
+            st.error(f'Impossibile salvare la spesa: {exc}')
+        else:
+            st.success('Spesa salvata.')
 
 elif page == 'Storico':
     st.markdown('''<div class="app-header"><div class="app-eyebrow">ARCHIVIO</div><div class="app-header-title">Storico</div><div class="app-header-sub">Consulta, modifica o elimina le registrazioni salvate.</div></div>''', unsafe_allow_html=True)
@@ -854,9 +868,14 @@ elif page == 'Storico':
                 fb = fb[pd.to_datetime(fb['data'], errors='coerce').dt.year == int(fy)]
 
             fb = fb.sort_values('data', ascending=False).copy()
-            fb_view = fb.copy()
+            fb_view = enrich_bets(fb)
             fb_view['data'] = pd.to_datetime(fb_view['data'], errors='coerce').dt.strftime('%d/%m/%Y')
-            st.dataframe(fb_view, hide_index=True, use_container_width=True, height=400)
+            st.dataframe(
+                fb_view[['id','data','descrizione','strategia','tipo','quota','stake',
+                         'esito','ritorno','profitto','evento_1','quota_1','esito_1',
+                         'evento_2','quota_2','esito_2','note_leggibili']],
+                hide_index=True, use_container_width=True, height=400,
+            )
 
             st.divider()
             st.subheader('Modifica giocata salvata')
@@ -882,6 +901,7 @@ elif page == 'Storico':
 
             current = bets[bets['id'] == int(selected_id)].iloc[0]
             sid = int(selected_id)
+            cur_strategy, cur_leg_1, cur_leg_2, cur_clean_note = split_bet_note(current.get('note'))
 
             # Dati delle singole selezioni, disponibili per le nuove giocate.
             cur_evento_1 = str(current.get('evento_1', '') or '')
@@ -953,10 +973,51 @@ elif page == 'Storico':
                 help='Si abilita solo con esito Cashout.'
             )
 
+            edit_strategy = st.selectbox(
+                'Strategia',
+                STRATEGIES,
+                index=STRATEGIES.index(cur_strategy),
+                key=f'edit_strategy_{sid}',
+            )
+            with st.expander('Dettaglio selezioni della giocata', expanded=False):
+                sel_1, odd_1 = st.columns([3, 1])
+                with sel_1:
+                    edit_evento_1 = st.text_input('Prima selezione', value=cur_evento_1,
+                                                 key=f'edit_evento_1_{sid}')
+                with odd_1:
+                    edit_quota_1 = st.number_input('Quota prima selezione',
+                                                  min_value=0.0, value=cur_quota_1,
+                                                  step=0.01, key=f'edit_quota_1_{sid}')
+                edit_leg_1 = st.selectbox('Esito prima selezione', LEG_RESULTS,
+                                          index=LEG_RESULTS.index(cur_leg_1),
+                                          key=f'edit_leg_1_{sid}')
+                if edit_type == 'Multipla':
+                    sel_2, odd_2 = st.columns([3, 1])
+                    with sel_2:
+                        edit_evento_2 = st.text_input('Seconda selezione', value=cur_evento_2,
+                                                     key=f'edit_evento_2_{sid}')
+                    with odd_2:
+                        edit_quota_2 = st.number_input('Quota seconda selezione',
+                                                      min_value=0.0, value=cur_quota_2,
+                                                      step=0.01, key=f'edit_quota_2_{sid}')
+                    edit_leg_2 = st.selectbox('Esito seconda selezione', LEG_RESULTS,
+                                              index=LEG_RESULTS.index(cur_leg_2),
+                                              key=f'edit_leg_2_{sid}')
+                    if edit_quota_1 > 0 and edit_quota_2 > 0:
+                        theoretical = edit_quota_1 * edit_quota_2
+                        if abs(theoretical - edit_odds) > 0.02:
+                            st.caption(
+                                f'Quote delle selezioni: prodotto {theoretical:.2f}. '
+                                f'Quota reale registrata: {edit_odds:.2f}. '
+                                'La quota reale non viene modificata automaticamente.'
+                            )
+                else:
+                    edit_evento_2, edit_quota_2, edit_leg_2 = '', 0.0, 'Non registrato'
+
             edit_note = st.text_input(
                 'Note',
-                value=str(current['note'] or ''),
-                key=f'edit_note_{sid}'
+                value=cur_clean_note,
+                key=f'edit_note_{sid}',
             )
 
             if edit_result == 'Vinta':
@@ -977,19 +1038,29 @@ elif page == 'Storico':
             ep2.metric('Profitto calcolato', fmt_eur(edit_profit))
 
             if st.button('Salva modifiche', type='primary', use_container_width=True, key=f'save_edit_{sid}'):
-                mask = bets['id'] == sid
-                bets.loc[mask, 'data'] = pd.Timestamp(edit_date)
-                bets.loc[mask, 'descrizione'] = edit_desc.strip()
-                bets.loc[mask, 'tipo'] = edit_type
-                bets.loc[mask, 'quota'] = float(edit_odds)
-                bets.loc[mask, 'stake'] = float(edit_stake)
-                bets.loc[mask, 'esito'] = edit_result
-                bets.loc[mask, 'ritorno'] = float(edit_ret)
-                bets.loc[mask, 'profitto'] = float(edit_profit)
-                bets.loc[mask, 'note'] = edit_note.strip()
-                save_bets(bets)
-                st.success('Giocata aggiornata correttamente.')
-                st.rerun()
+                updated = current.to_dict()
+                updated.update({
+                    'data': pd.Timestamp(edit_date),
+                    'descrizione': edit_desc.strip(),
+                    'tipo': edit_type,
+                    'quota': float(edit_odds),
+                    'stake': float(edit_stake),
+                    'esito': edit_result,
+                    'ritorno': float(edit_ret),
+                    'profitto': float(edit_profit),
+                    'note': pack_bet_note(edit_note, edit_strategy, edit_leg_1, edit_leg_2),
+                    'evento_1': edit_evento_1.strip(),
+                    'quota_1': float(edit_quota_1),
+                    'evento_2': edit_evento_2.strip(),
+                    'quota_2': float(edit_quota_2),
+                })
+                try:
+                    _sb_update('giocate', sid, _bet_payload(updated))
+                except Exception as exc:
+                    st.error(f'Impossibile aggiornare la giocata: {exc}')
+                else:
+                    st.success('Giocata aggiornata correttamente.')
+                    st.rerun()
 
             st.divider()
             st.subheader('Elimina giocata')
@@ -1005,10 +1076,13 @@ elif page == 'Storico':
                 use_container_width=True,
                 key=f'delete_bet_{sid}'
             ):
-                bets = bets[bets['id'] != sid].copy()
-                save_bets(bets)
-                st.success('Giocata eliminata.')
-                st.rerun()
+                try:
+                    _sb_delete('giocate', sid)
+                except Exception as exc:
+                    st.error(f'Impossibile eliminare la giocata: {exc}')
+                else:
+                    st.success('Giocata eliminata.')
+                    st.rerun()
 
     with tab2:
         if costs.empty:
