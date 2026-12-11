@@ -285,7 +285,25 @@ def _sb_select(logical):
         raise RuntimeError(f'SELECT {table}: {r.status_code} {r.text}')
     return r.json()
 
+def _test_writes_active():
+    """Questa branch di prova resta in sola lettura salvo consenso esplicito."""
+    try:
+        value = st.secrets.get('bm_v2_enable_writes', False)
+    except Exception:
+        value = False
+    return str(value).strip().lower() in ('true', '1', 'yes', 'on')
+
+
+def _require_test_writes():
+    if not _test_writes_active():
+        raise RuntimeError(
+            'V2 TEST in sola lettura. Per provare i salvataggi usa un '
+            'database Supabase di test e abilita bm_v2_enable_writes nei Secrets.'
+        )
+
+
 def _sb_insert(logical, payload):
+    _require_test_writes()
     base, _ = _supabase_cfg()
     table = _resolve_table(logical)
     r = requests.post(
@@ -302,6 +320,7 @@ def _sb_insert(logical, payload):
     return rows
 
 def _sb_update(logical, row_id, payload):
+    _require_test_writes()
     base, _ = _supabase_cfg()
     table = _resolve_table(logical)
     r = requests.patch(
@@ -318,6 +337,7 @@ def _sb_update(logical, row_id, payload):
         raise RuntimeError(f'UPDATE {table}: nessuna riga aggiornata (ID {row_id}).')
 
 def _sb_delete(logical, row_id):
+    _require_test_writes()
     base, _ = _supabase_cfg()
     table = _resolve_table(logical)
     r = requests.delete(
@@ -609,6 +629,10 @@ st.sidebar.caption('Versione di prova · Originale invariato')
 page = st.sidebar.radio('Menu', ['Riepilogo','Mese','Nuova giocata','Nuova spesa','Storico','Impostazioni'], label_visibility='collapsed')
 st.sidebar.divider()
 st.sidebar.caption("Archivio: **Supabase Cloud**")
+if _test_writes_active():
+    st.sidebar.warning('TEST: scritture ABILITATE. Usare un database di prova.')
+else:
+    st.sidebar.info('TEST: SOLA LETTURA. Nessun salvataggio sul database.')
 
 if page == 'Riepilogo':
     c1, c2 = st.columns([5,1])
@@ -1236,5 +1260,5 @@ else:
     st.download_button('Scarica backup Excel', data=export_excel(bets,costs,config), file_name=f'Betting_Manager_Backup_{date.today().isoformat()}.xlsx', mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', use_container_width=True)
     st.divider()
     st.success('Archivio Supabase Cloud attivo.')
-    st.info('V2 TEST: verifica la configurazione prima di collegarla al database reale. Le azioni in questa versione operano sulle singole righe Supabase.')
+    st.info('V2 TEST parte in sola lettura. Per provare scritture mirate, configura un database Supabase di test e attiva bm_v2_enable_writes nei Secrets.')
     st.caption('Le strategie e gli esiti delle selezioni vengono codificati in modo leggibile nella colonna note già esistente, senza migrazioni del database.')
