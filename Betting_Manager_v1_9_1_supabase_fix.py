@@ -582,7 +582,7 @@ def require_optional_password():
         secret = ''
     if not secret:
         st.sidebar.warning(
-            'Accesso senza password interna: se l’app e' pubblica, '
+            "Accesso senza password interna: se l’app è pubblica, "
             'imposta app_password nei Secrets oppure rendila privata.'
         )
         return
