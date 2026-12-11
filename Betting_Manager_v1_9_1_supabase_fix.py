@@ -604,8 +604,8 @@ costs = load_costs()
 config = load_config()
 capital = float(config.get('capitale_iniziale', 1000.0))
 
-st.sidebar.markdown('## BETTING MANAGER')
-st.sidebar.caption('Performance · Bankroll · Costi')
+st.sidebar.markdown('## BETTING MANAGER V2 TEST')
+st.sidebar.caption('Versione di prova · Originale invariato')
 page = st.sidebar.radio('Menu', ['Riepilogo','Mese','Nuova giocata','Nuova spesa','Storico','Impostazioni'], label_visibility='collapsed')
 st.sidebar.divider()
 st.sidebar.caption("Archivio: **Supabase Cloud**")
@@ -1184,16 +1184,22 @@ elif page == 'Storico':
                 use_container_width=True,
                 key=f'save_cost_edit_{cost_sid}'
             ):
-                mask = costs['id'] == cost_sid
-                costs.loc[mask, 'data'] = pd.Timestamp(edit_cost_date)
-                costs.loc[mask, 'servizio'] = edit_service.strip()
-                costs.loc[mask, 'categoria'] = edit_category
-                costs.loc[mask, 'importo'] = float(edit_amount)
-                costs.loc[mask, 'periodicita'] = edit_periodicity
-                costs.loc[mask, 'note'] = edit_cost_note.strip()
-                save_costs(costs)
-                st.success('Spesa / abbonamento aggiornata correttamente.')
-                st.rerun()
+                updated_cost = current_cost.to_dict()
+                updated_cost.update({
+                    'data': pd.Timestamp(edit_cost_date),
+                    'servizio': edit_service.strip(),
+                    'categoria': edit_category,
+                    'importo': float(edit_amount),
+                    'periodicita': edit_periodicity,
+                    'note': edit_cost_note.strip(),
+                })
+                try:
+                    _sb_update('spese', cost_sid, _cost_payload(updated_cost))
+                except Exception as exc:
+                    st.error(f'Impossibile aggiornare la spesa: {exc}')
+                else:
+                    st.success('Spesa / abbonamento aggiornata correttamente.')
+                    st.rerun()
 
             st.divider()
             st.subheader('Elimina spesa / abbonamento')
@@ -1210,10 +1216,13 @@ elif page == 'Storico':
                 use_container_width=True,
                 key=f'delete_cost_{cost_sid}'
             ):
-                costs = costs[costs['id'] != cost_sid].copy()
-                save_costs(costs)
-                st.success('Spesa / abbonamento eliminata.')
-                st.rerun()
+                try:
+                    _sb_delete('spese', cost_sid)
+                except Exception as exc:
+                    st.error(f'Impossibile eliminare la spesa: {exc}')
+                else:
+                    st.success('Spesa / abbonamento eliminata.')
+                    st.rerun()
 
 else:
     st.markdown('''<div class="app-header"><div class="app-eyebrow">CONFIGURAZIONE</div><div class="app-header-title">Impostazioni</div><div class="app-header-sub">Capitale iniziale, archivio e backup.</div></div>''', unsafe_allow_html=True)
@@ -1227,4 +1236,5 @@ else:
     st.download_button('Scarica backup Excel', data=export_excel(bets,costs,config), file_name=f'Betting_Manager_Backup_{date.today().isoformat()}.xlsx', mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', use_container_width=True)
     st.divider()
     st.success('Archivio Supabase Cloud attivo.')
-    st.caption('Giocate, spese e configurazione vengono salvate direttamente online su Supabase.')
+    st.info('V2 TEST: verifica la configurazione prima di collegarla al database reale. Le azioni in questa versione operano sulle singole righe Supabase.')
+    st.caption('Le strategie e gli esiti delle selezioni vengono codificati in modo leggibile nella colonna note già esistente, senza migrazioni del database.')
