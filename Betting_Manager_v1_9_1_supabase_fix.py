@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
 import json
+import re
+import hmac
 import requests
 from pathlib import Path
 from datetime import date
@@ -173,6 +175,49 @@ hr{
 BET_COLUMNS = ['id','data','descrizione','tipo','quota','stake','esito','ritorno','profitto','note','evento_1','quota_1','evento_2','quota_2']
 COST_COLUMNS = ['id','data','servizio','categoria','importo','periodicita','note']
 
+# Metadati delle nuove giocate: salvati nella colonna note già esistente.
+# Nessuna modifica alle tabelle Supabase e nessuna conversione dello storico.
+STRATEGIES = ['PRE-MATCH', 'LIVE', 'ALTRO', 'Non classificata']
+LEG_RESULTS = ['Non registrato', 'Vinta', 'Persa', 'Void']
+BET_META_PATTERN = re.compile(r'^\[BM2\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\](?:\s+|$)')
+
+
+def split_bet_note(value):
+    raw = '' if value is None or pd.isna(value) else str(value)
+    match = BET_META_PATTERN.match(raw)
+    if not match:
+        return 'Non classificata', 'Non registrato', 'Non registrato', raw
+    strategy, first, second = match.group(1), match.group(2), match.group(3)
+    if strategy not in STRATEGIES or first not in LEG_RESULTS or second not in LEG_RESULTS:
+        return 'Non classificata', 'Non registrato', 'Non registrato', raw
+    return strategy, first, second, raw[match.end():].strip()
+
+
+def pack_bet_note(note, strategy, first='Non registrato', second='Non registrato'):
+    strategy = strategy if strategy in STRATEGIES else 'Non classificata'
+    first = first if first in LEG_RESULTS else 'Non registrato'
+    second = second if second in LEG_RESULTS else 'Non registrato'
+    body = str(note or '').strip()
+    if strategy == 'Non classificata' and first == second == 'Non registrato':
+        return body
+    return f'[BM2|{strategy}|{first}|{second}] {body}'.strip()
+
+
+def enrich_bets(bets):
+    """Colonne di lettura soltanto: non modifica il database."""
+    view = bets.copy()
+    if view.empty:
+        for col in ['strategia', 'esito_1', 'esito_2', 'note_leggibili']:
+            view[col] = pd.Series(dtype=str)
+        return view
+    unpacked = [split_bet_note(n) for n in view['note']]
+    view['strategia'] = [x[0] for x in unpacked]
+    view['esito_1'] = [x[1] for x in unpacked]
+    view['esito_2'] = [x[2] for x in unpacked]
+    view['note_leggibili'] = [x[3] for x in unpacked]
+    return view
+
+
 # ============================================================
 # SUPABASE CLOUD
 # ============================================================
@@ -251,7 +296,10 @@ def _sb_insert(logical, payload):
     )
     if r.status_code >= 400:
         raise RuntimeError(f'INSERT {table}: {r.status_code} {r.text}')
-    return r.json() if r.text else []
+    rows = r.json() if r.text else []
+    if not rows:
+        raise RuntimeError(f'INSERT {table}: nessuna riga creata.')
+    return rows
 
 def _sb_update(logical, row_id, payload):
     base, _ = _supabase_cfg()
@@ -265,18 +313,24 @@ def _sb_update(logical, row_id, payload):
     )
     if r.status_code >= 400:
         raise RuntimeError(f'UPDATE {table}: {r.status_code} {r.text}')
+    updated = r.json() if r.text else []
+    if not updated:
+        raise RuntimeError(f'UPDATE {table}: nessuna riga aggiornata (ID {row_id}).')
 
 def _sb_delete(logical, row_id):
     base, _ = _supabase_cfg()
     table = _resolve_table(logical)
     r = requests.delete(
         f'{base}/rest/v1/{table}',
-        headers=_sb_headers('return=minimal'),
+        headers=_sb_headers('return=representation'),
         params={'id': f'eq.{int(row_id)}'},
         timeout=20
     )
     if r.status_code >= 400:
         raise RuntimeError(f'DELETE {table}: {r.status_code} {r.text}')
+    deleted = r.json() if r.text else []
+    if not deleted:
+        raise RuntimeError(f'DELETE {table}: nessuna riga eliminata (ID {row_id}).')
 
 def normalize_bets(df):
     df = df.copy()
@@ -338,37 +392,9 @@ def _cost_payload(row):
         'note': str(row.get('note','') or '')
     }
 
-def save_bets(df):
-    df = normalize_bets(df)
-    remote = load_bets()
-    remote_ids = set(remote['id'].astype(int).tolist()) if len(remote) else set()
-    local_ids = set(df['id'].astype(int).tolist()) if len(df) else set()
-
-    for rid in remote_ids - local_ids:
-        _sb_delete('giocate', rid)
-
-    for _, row in df.iterrows():
-        rid = int(row['id'])
-        if rid in remote_ids:
-            _sb_update('giocate', rid, _bet_payload(row))
-        else:
-            _sb_insert('giocate', _bet_payload(row))
-
-def save_costs(df):
-    df = normalize_costs(df)
-    remote = load_costs()
-    remote_ids = set(remote['id'].astype(int).tolist()) if len(remote) else set()
-    local_ids = set(df['id'].astype(int).tolist()) if len(df) else set()
-
-    for rid in remote_ids - local_ids:
-        _sb_delete('spese', rid)
-
-    for _, row in df.iterrows():
-        rid = int(row['id'])
-        if rid in remote_ids:
-            _sb_update('spese', rid, _cost_payload(row))
-        else:
-            _sb_insert('spese', _cost_payload(row))
+# IMPORTANTE: non usare sincronizzazioni dell'intero archivio.
+# Ogni azione aggiorna esclusivamente la riga coinvolta tramite _sb_insert,
+# _sb_update o _sb_delete. Le operazioni massivamente distruttive sono disabilitate.
 
 def load_config():
     out = {'capitale_iniziale':1000.0}
