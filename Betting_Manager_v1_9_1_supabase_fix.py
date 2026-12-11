@@ -429,7 +429,9 @@ def fmt_pct(x):
 
 
 def metrics_for(bets, costs, capital):
-    settled = bets[bets['esito'].isin(['Vinta','Persa','Void'])].copy()
+    """I costi software sono esterni al bankroll; cashout incluso nelle chiuse."""
+    settled = bets[bets['esito'].isin(['Vinta', 'Persa', 'Cashout', 'Void'])].copy()
+    opened = bets[bets['esito'] == 'Aperta'].copy()
     total_staked = float(settled['stake'].sum())
     total_return = float(settled['ritorno'].sum())
     betting_profit = float(settled['profitto'].sum())
@@ -437,41 +439,119 @@ def metrics_for(bets, costs, capital):
     net_profit = betting_profit - total_costs
     won = int((settled['esito'] == 'Vinta').sum())
     lost = int((settled['esito'] == 'Persa').sum())
+    cashouts = int((settled['esito'] == 'Cashout').sum())
     hit = won / (won + lost) if (won + lost) else 0.0
-    avg_odds = float(settled.loc[settled['quota'] > 0, 'quota'].mean()) if (settled['quota'] > 0).any() else 0.0
+    avg_odds = (float(settled.loc[settled['quota'] > 0, 'quota'].mean())
+                if (settled['quota'] > 0).any() else 0.0)
     roi_bet = betting_profit / total_staked if total_staked else 0.0
-    roi_net = net_profit / (total_staked + total_costs) if (total_staked + total_costs) else 0.0
+    open_stake = float(opened['stake'].sum())
+    betting_bankroll = float(capital) + betting_profit
     return {
-        'total_staked': total_staked, 'total_return': total_return, 'betting_profit': betting_profit,
-        'total_costs': total_costs, 'net_profit': net_profit, 'won': won, 'lost': lost,
-        'hit': hit, 'avg_odds': avg_odds, 'roi_bet': roi_bet, 'roi_net': roi_net,
-        'bankroll': capital + net_profit, 'n_bets': len(settled)
+        'total_staked': total_staked,
+        'total_return': total_return,
+        'betting_profit': betting_profit,
+        'total_costs': total_costs,
+        'net_profit': net_profit,
+        'won': won, 'lost': lost, 'cashouts': cashouts,
+        'hit': hit, 'avg_odds': avg_odds, 'roi_bet': roi_bet,
+        'bankroll': betting_bankroll,
+        'bankroll_available': betting_bankroll - open_stake,
+        'open_stake': open_stake, 'open_count': len(opened),
+        'n_bets': len(settled),
     }
 
 
-def max_drawdown(bets, costs, capital):
+def bankroll_snapshot(all_bets, capital, cutoff_date=None):
+    """Saldo betting dall'inizio, NON solo dalle giocate dell'anno selezionato.
+
+    Non sottrae abbonamenti. Il dato storico usa la data della giocata,
+    poiche' l'archivio non contiene la data di chiusura effettiva.
+    """
+    scope = all_bets.copy()
+    if cutoff_date is not None and not scope.empty:
+        dates = pd.to_datetime(scope['data'], errors='coerce')
+        scope = scope[dates <= pd.Timestamp(cutoff_date)]
+    done = scope[scope['esito'].isin(['Vinta', 'Persa', 'Cashout', 'Void'])]
+    pending = scope[scope['esito'] == 'Aperta']
+    realized = float(done['profitto'].sum())
+    locked = float(pending['stake'].sum())
+    total = float(capital) + realized
+    return {'total': total, 'available': total - locked,
+            'locked': locked, 'pending': len(pending)}
+
+
+def max_drawdown(bets, capital=0.0):
+    """Drawdown del solo betting: NON comprende spese pagate esternamente."""
     events = []
-    for _, r in bets[bets['esito'].isin(['Vinta','Persa','Void'])].iterrows():
-        if pd.notna(r['data']):
-            events.append((r['data'], float(r['profitto'])))
-    for _, r in costs.iterrows():
-        if pd.notna(r['data']):
-            events.append((r['data'], -float(r['importo'])))
-    events.sort(key=lambda x: x[0])
-    bal = float(capital)
-    peak = bal
-    dd = 0.0
-    for _, p in events:
-        bal += p
-        peak = max(peak, bal)
-        dd = max(dd, peak - bal)
-    return dd
+    for _, row in bets[bets['esito'].isin(['Vinta', 'Persa', 'Cashout', 'Void'])].iterrows():
+        if pd.notna(row['data']):
+            events.append((row['data'], int(row['id']), float(row['profitto'])))
+    events.sort(key=lambda x: (x[0], x[1]))
+    balance = float(capital)
+    peak = balance
+    drawdown = 0.0
+    for _, _, profit in events:
+        balance += profit
+        peak = max(peak, balance)
+        drawdown = max(drawdown, peak - balance)
+    return drawdown
+
+
+def strategy_performance(bets):
+    """Mostra rendimento per strategia; giocate precedenti restano Non classificate."""
+    view = enrich_bets(bets)
+    columns = ['Strategia', 'Giocate chiuse', 'Giocate aperte', 'Puntato €',
+               'Utile betting €', 'ROI betting %', 'Hit rate %', 'Cashout']
+    if view.empty:
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for strategy, part in view.groupby('strategia', sort=False):
+        result = metrics_for(part, pd.DataFrame(columns=COST_COLUMNS), 0)
+        rows.append({
+            'Strategia': strategy,
+            'Giocate chiuse': result['n_bets'],
+            'Giocate aperte': result['open_count'],
+            'Puntato €': round(result['total_staked'], 2),
+            'Utile betting €': round(result['betting_profit'], 2),
+            'ROI betting %': round(result['roi_bet'] * 100, 1),
+            'Hit rate %': round(result['hit'] * 100, 1) if result['won'] + result['lost'] else None,
+            'Cashout': result['cashouts'],
+        })
+    return pd.DataFrame(rows, columns=columns).sort_values('Utile betting €', ascending=False)
+
+
+def selections_performance(bets):
+    """Controllo sulle selezioni delle multiple, solo per quelle con esito registrato.
+
+    Non confondere le selezioni individuali con le scommesse: le doppie
+    contano sempre UNA sola volta nei KPI economici.
+    """
+    view = enrich_bets(bets)
+    rows = []
+    for _, r in view[view['tipo'] == 'Multipla'].iterrows():
+        for leg in (1, 2):
+            result = r.get(f'esito_{leg}')
+            event = r.get(f'evento_{leg}', '')
+            if result in ('Vinta', 'Persa', 'Void') and str(event or '').strip():
+                rows.append({'Esito': result, 'Evento': str(event),
+                             'Scommessa ID': int(r['id']),
+                             'Selezione': leg,
+                             'Strategia': r['strategia']})
+    if not rows:
+        return {'total': 0, 'won': 0, 'lost': 0, 'void': 0, 'hit': None}
+    won = sum(r['Esito'] == 'Vinta' for r in rows)
+    lost = sum(r['Esito'] == 'Persa' for r in rows)
+    void = sum(r['Esito'] == 'Void' for r in rows)
+    return {'total': len(rows), 'won': won, 'lost': lost, 'void': void,
+            'hit': (won / (won + lost)) if won + lost else None}
 
 
 def export_excel(bets, costs, config):
+    """Backup mantiene la colonna note originale con metadati incorporati."""
     out = BytesIO()
+    enriched = enrich_bets(bets)
     with pd.ExcelWriter(out, engine='openpyxl') as writer:
-        bets.to_excel(writer, sheet_name='GIOCATE', index=False)
+        enriched.to_excel(writer, sheet_name='GIOCATE', index=False)
         costs.to_excel(writer, sheet_name='SPESE', index=False)
         pd.DataFrame([config]).to_excel(writer, sheet_name='CONFIG', index=False)
     out.seek(0)
@@ -494,6 +574,31 @@ def years_available(bets, costs):
 
 MONTHS = [(1,'GEN'),(2,'FEB'),(3,'MAR'),(4,'APR'),(5,'MAG'),(6,'GIU'),(7,'LUG'),(8,'AGO'),(9,'SET'),(10,'OTT'),(11,'NOV'),(12,'DIC')]
 
+def require_optional_password():
+    """Protezione opzionale: per app pubbliche impostare app_password nei Secrets."""
+    try:
+        secret = str(st.secrets.get('app_password', '')).strip()
+    except Exception:
+        secret = ''
+    if not secret:
+        st.sidebar.warning(
+            'Accesso senza password interna: se l’app e' pubblica, '
+            'imposta app_password nei Secrets oppure rendila privata.'
+        )
+        return
+    if st.session_state.get('bm2_authenticated'):
+        return
+    st.title('Betting Manager - Accesso')
+    supplied = st.text_input('Password', type='password', key='bm2_password')
+    if st.button('Accedi', type='primary'):
+        if hmac.compare_digest(supplied, secret):
+            st.session_state['bm2_authenticated'] = True
+            st.rerun()
+        st.error('Password non corretta.')
+    st.stop()
+
+
+require_optional_password()
 bets = load_bets()
 costs = load_costs()
 config = load_config()
