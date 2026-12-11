@@ -187,7 +187,8 @@ class SettingsTests(unittest.TestCase):
             def broken(_):
                 raise RuntimeError("config not readable")
             env["_sb_select"] = broken
-            self.assertIn("capitale", env["load_config"]())
+            self.assertIn("capitale_iniziale", env["load_config"]())
+            self.assertIn("config not readable", env["st"].session_state["bm_config_warning"])
         finally:
             env["st"] = orig
             if old is None:
