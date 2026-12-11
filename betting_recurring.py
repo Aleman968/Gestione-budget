@@ -126,7 +126,7 @@ def sync_recurring_costs(costs, select, insert, update, normalize_costs, today=N
     items = costs.to_dict("records")
 
     # Converte le voci storiche ricorrenti in un solo abbonamento per servizio.
-    # Parte dall'ULTIMA voce manuale: non inventa spese nei vecchi mesi.
+    # La ricorrenza si attiva oggi: non inventa addebiti storici prima dell'attivazione.
     manual = [
         r for r in items
         if not _auto_marker(r)
@@ -170,7 +170,7 @@ def sync_recurring_costs(costs, select, insert, update, normalize_costs, today=N
             "importo": float(latest["importo"]),
             "anchor_date": _cost_date(latest["data"]).isoformat(),
             "active": True,
-            "resume_from": None,
+            "resume_from": today.isoformat(),  # Non generare arretrati anteriori alla prima attivazione.
             "source_ids": ids,
         }
         if not math.isfinite(sub["importo"]) or sub["importo"] < 0:
