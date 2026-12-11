@@ -1,12 +1,25 @@
 import streamlit as st
 import pandas as pd
 import json
+import runpy
 import requests
 from pathlib import Path
 from datetime import date
 from io import BytesIO
 
 st.set_page_config(page_title='Betting Manager', page_icon='📊', layout='wide')
+
+# Single Streamlit app: original V1 remains default; V2 is a read-only preview.
+# Switching back to V1 requires only choosing the original in the sidebar.
+_BM_VERSION = st.sidebar.radio(
+    'Versione del Betting Manager',
+    ['Versione attuale', 'V2 anteprima (sola lettura)'],
+    key='bm_version_mode',
+)
+if _BM_VERSION == 'V2 anteprima (sola lettura)':
+    _v2_script = Path(__file__).with_name('Betting_Manager_v2_preview.py')
+    runpy.run_path(str(_v2_script), run_name='__main__')
+    st.stop()
 
 st.markdown('''
 <style>
