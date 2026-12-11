@@ -14,6 +14,7 @@ tree = ast.parse(source_text, filename=str(SOURCE))
 
 functions = {
     "split_bet_note", "pack_bet_note", "enrich_bets", "metrics_for",
+    "normalize_bets", "normalize_costs",
     "bankroll_snapshot", "max_drawdown", "strategy_performance",
     "selections_performance", "_sb_insert", "_sb_update", "_sb_delete",
     "_test_writes_active", "_require_test_writes",
@@ -108,6 +109,19 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(env["split_bet_note"](val), ("LIVE", "Vinta", "Persa", "prova"))
         self.assertEqual(env["split_bet_note"]("mia nota"),
                          ("Non classificata", "Non registrato", "Non registrato", "mia nota"))
+
+    def test_legacy_null_text_fields_are_blank_not_nan(self):
+        bets = env["normalize_bets"](pd.DataFrame([{
+            "id": 3, "data": "2026-02-01", "note": None,
+            "evento_1": float("nan"), "evento_2": None,
+        }]))
+        self.assertEqual(bets.iloc[0]["note"], "")
+        self.assertEqual(bets.iloc[0]["evento_1"], "")
+        self.assertEqual(bets.iloc[0]["evento_2"], "")
+        costs = env["normalize_costs"](pd.DataFrame([{
+            "id": 1, "data": "2026-02-01", "note": None,
+        }]))
+        self.assertEqual(costs.iloc[0]["note"], "")
 
     def test_invalid_markup_does_not_erase_notes(self):
         raw = "[BM2|Sconosciuta|Vinta|Persa] un dato"
