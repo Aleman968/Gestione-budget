@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
 import json
+import re
+import hmac
 import requests
 from pathlib import Path
 from datetime import date
@@ -173,6 +175,49 @@ hr{
 BET_COLUMNS = ['id','data','descrizione','tipo','quota','stake','esito','ritorno','profitto','note','evento_1','quota_1','evento_2','quota_2']
 COST_COLUMNS = ['id','data','servizio','categoria','importo','periodicita','note']
 
+# Metadati delle nuove giocate: salvati nella colonna note già esistente.
+# Nessuna modifica alle tabelle Supabase e nessuna conversione dello storico.
+STRATEGIES = ['PRE-MATCH', 'LIVE', 'ALTRO', 'Non classificata']
+LEG_RESULTS = ['Non registrato', 'Vinta', 'Persa', 'Void']
+BET_META_PATTERN = re.compile(r'^\[BM2\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\](?:\s+|$)')
+
+
+def split_bet_note(value):
+    raw = '' if value is None or pd.isna(value) else str(value)
+    match = BET_META_PATTERN.match(raw)
+    if not match:
+        return 'Non classificata', 'Non registrato', 'Non registrato', raw
+    strategy, first, second = match.group(1), match.group(2), match.group(3)
+    if strategy not in STRATEGIES or first not in LEG_RESULTS or second not in LEG_RESULTS:
+        return 'Non classificata', 'Non registrato', 'Non registrato', raw
+    return strategy, first, second, raw[match.end():].strip()
+
+
+def pack_bet_note(note, strategy, first='Non registrato', second='Non registrato'):
+    strategy = strategy if strategy in STRATEGIES else 'Non classificata'
+    first = first if first in LEG_RESULTS else 'Non registrato'
+    second = second if second in LEG_RESULTS else 'Non registrato'
+    body = str(note or '').strip()
+    if strategy == 'Non classificata' and first == second == 'Non registrato':
+        return body
+    return f'[BM2|{strategy}|{first}|{second}] {body}'.strip()
+
+
+def enrich_bets(bets):
+    """Colonne di lettura soltanto: non modifica il database."""
+    view = bets.copy()
+    if view.empty:
+        for col in ['strategia', 'esito_1', 'esito_2', 'note_leggibili']:
+            view[col] = pd.Series(dtype=str)
+        return view
+    unpacked = [split_bet_note(n) for n in view['note']]
+    view['strategia'] = [x[0] for x in unpacked]
+    view['esito_1'] = [x[1] for x in unpacked]
+    view['esito_2'] = [x[2] for x in unpacked]
+    view['note_leggibili'] = [x[3] for x in unpacked]
+    return view
+
+
 # ============================================================
 # SUPABASE CLOUD
 # ============================================================
@@ -240,7 +285,25 @@ def _sb_select(logical):
         raise RuntimeError(f'SELECT {table}: {r.status_code} {r.text}')
     return r.json()
 
+def _test_writes_active():
+    """Questa branch di prova resta in sola lettura salvo consenso esplicito."""
+    try:
+        value = st.secrets.get('bm_v2_enable_writes', False)
+    except Exception:
+        value = False
+    return str(value).strip().lower() in ('true', '1', 'yes', 'on')
+
+
+def _require_test_writes():
+    if not _test_writes_active():
+        raise RuntimeError(
+            'V2 TEST in sola lettura. Per provare i salvataggi usa un '
+            'database Supabase di test e abilita bm_v2_enable_writes nei Secrets.'
+        )
+
+
 def _sb_insert(logical, payload):
+    _require_test_writes()
     base, _ = _supabase_cfg()
     table = _resolve_table(logical)
     r = requests.post(
@@ -251,9 +314,13 @@ def _sb_insert(logical, payload):
     )
     if r.status_code >= 400:
         raise RuntimeError(f'INSERT {table}: {r.status_code} {r.text}')
-    return r.json() if r.text else []
+    rows = r.json() if r.text else []
+    if not rows:
+        raise RuntimeError(f'INSERT {table}: nessuna riga creata.')
+    return rows
 
 def _sb_update(logical, row_id, payload):
+    _require_test_writes()
     base, _ = _supabase_cfg()
     table = _resolve_table(logical)
     r = requests.patch(
@@ -265,18 +332,25 @@ def _sb_update(logical, row_id, payload):
     )
     if r.status_code >= 400:
         raise RuntimeError(f'UPDATE {table}: {r.status_code} {r.text}')
+    updated = r.json() if r.text else []
+    if not updated:
+        raise RuntimeError(f'UPDATE {table}: nessuna riga aggiornata (ID {row_id}).')
 
 def _sb_delete(logical, row_id):
+    _require_test_writes()
     base, _ = _supabase_cfg()
     table = _resolve_table(logical)
     r = requests.delete(
         f'{base}/rest/v1/{table}',
-        headers=_sb_headers('return=minimal'),
+        headers=_sb_headers('return=representation'),
         params={'id': f'eq.{int(row_id)}'},
         timeout=20
     )
     if r.status_code >= 400:
         raise RuntimeError(f'DELETE {table}: {r.status_code} {r.text}')
+    deleted = r.json() if r.text else []
+    if not deleted:
+        raise RuntimeError(f'DELETE {table}: nessuna riga eliminata (ID {row_id}).')
 
 def normalize_bets(df):
     df = df.copy()
@@ -287,6 +361,8 @@ def normalize_bets(df):
     for c in ['quota','stake','ritorno','profitto','quota_1','quota_2']:
         df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0.0)
     df['id'] = pd.to_numeric(df['id'], errors='coerce').fillna(0).astype(int)
+    for column in ['descrizione','tipo','esito','note','evento_1','evento_2']:
+        df[column] = df[column].fillna('').astype(str)
     return df[BET_COLUMNS]
 
 def normalize_costs(df):
@@ -297,6 +373,8 @@ def normalize_costs(df):
     df['data'] = pd.to_datetime(df['data'], errors='coerce')
     df['importo'] = pd.to_numeric(df['importo'], errors='coerce').fillna(0.0)
     df['id'] = pd.to_numeric(df['id'], errors='coerce').fillna(0).astype(int)
+    for column in ['servizio','categoria','periodicita','note']:
+        df[column] = df[column].fillna('').astype(str)
     return df[COST_COLUMNS]
 
 def load_bets():
@@ -338,37 +416,9 @@ def _cost_payload(row):
         'note': str(row.get('note','') or '')
     }
 
-def save_bets(df):
-    df = normalize_bets(df)
-    remote = load_bets()
-    remote_ids = set(remote['id'].astype(int).tolist()) if len(remote) else set()
-    local_ids = set(df['id'].astype(int).tolist()) if len(df) else set()
-
-    for rid in remote_ids - local_ids:
-        _sb_delete('giocate', rid)
-
-    for _, row in df.iterrows():
-        rid = int(row['id'])
-        if rid in remote_ids:
-            _sb_update('giocate', rid, _bet_payload(row))
-        else:
-            _sb_insert('giocate', _bet_payload(row))
-
-def save_costs(df):
-    df = normalize_costs(df)
-    remote = load_costs()
-    remote_ids = set(remote['id'].astype(int).tolist()) if len(remote) else set()
-    local_ids = set(df['id'].astype(int).tolist()) if len(df) else set()
-
-    for rid in remote_ids - local_ids:
-        _sb_delete('spese', rid)
-
-    for _, row in df.iterrows():
-        rid = int(row['id'])
-        if rid in remote_ids:
-            _sb_update('spese', rid, _cost_payload(row))
-        else:
-            _sb_insert('spese', _cost_payload(row))
+# IMPORTANTE: non usare sincronizzazioni dell'intero archivio.
+# Ogni azione aggiorna esclusivamente la riga coinvolta tramite _sb_insert,
+# _sb_update o _sb_delete. Le operazioni massivamente distruttive sono disabilitate.
 
 def load_config():
     out = {'capitale_iniziale':1000.0}
@@ -403,7 +453,9 @@ def fmt_pct(x):
 
 
 def metrics_for(bets, costs, capital):
-    settled = bets[bets['esito'].isin(['Vinta','Persa','Void'])].copy()
+    """I costi software sono esterni al bankroll; cashout incluso nelle chiuse."""
+    settled = bets[bets['esito'].isin(['Vinta', 'Persa', 'Cashout', 'Void'])].copy()
+    opened = bets[bets['esito'] == 'Aperta'].copy()
     total_staked = float(settled['stake'].sum())
     total_return = float(settled['ritorno'].sum())
     betting_profit = float(settled['profitto'].sum())
@@ -411,41 +463,119 @@ def metrics_for(bets, costs, capital):
     net_profit = betting_profit - total_costs
     won = int((settled['esito'] == 'Vinta').sum())
     lost = int((settled['esito'] == 'Persa').sum())
+    cashouts = int((settled['esito'] == 'Cashout').sum())
     hit = won / (won + lost) if (won + lost) else 0.0
-    avg_odds = float(settled.loc[settled['quota'] > 0, 'quota'].mean()) if (settled['quota'] > 0).any() else 0.0
+    avg_odds = (float(settled.loc[settled['quota'] > 0, 'quota'].mean())
+                if (settled['quota'] > 0).any() else 0.0)
     roi_bet = betting_profit / total_staked if total_staked else 0.0
-    roi_net = net_profit / (total_staked + total_costs) if (total_staked + total_costs) else 0.0
+    open_stake = float(opened['stake'].sum())
+    betting_bankroll = float(capital) + betting_profit
     return {
-        'total_staked': total_staked, 'total_return': total_return, 'betting_profit': betting_profit,
-        'total_costs': total_costs, 'net_profit': net_profit, 'won': won, 'lost': lost,
-        'hit': hit, 'avg_odds': avg_odds, 'roi_bet': roi_bet, 'roi_net': roi_net,
-        'bankroll': capital + net_profit, 'n_bets': len(settled)
+        'total_staked': total_staked,
+        'total_return': total_return,
+        'betting_profit': betting_profit,
+        'total_costs': total_costs,
+        'net_profit': net_profit,
+        'won': won, 'lost': lost, 'cashouts': cashouts,
+        'hit': hit, 'avg_odds': avg_odds, 'roi_bet': roi_bet,
+        'bankroll': betting_bankroll,
+        'bankroll_available': betting_bankroll - open_stake,
+        'open_stake': open_stake, 'open_count': len(opened),
+        'n_bets': len(settled),
     }
 
 
-def max_drawdown(bets, costs, capital):
+def bankroll_snapshot(all_bets, capital, cutoff_date=None):
+    """Saldo betting dall'inizio, NON solo dalle giocate dell'anno selezionato.
+
+    Non sottrae abbonamenti. Il dato storico usa la data della giocata,
+    poiche' l'archivio non contiene la data di chiusura effettiva.
+    """
+    scope = all_bets.copy()
+    if cutoff_date is not None and not scope.empty:
+        dates = pd.to_datetime(scope['data'], errors='coerce')
+        scope = scope[dates <= pd.Timestamp(cutoff_date)]
+    done = scope[scope['esito'].isin(['Vinta', 'Persa', 'Cashout', 'Void'])]
+    pending = scope[scope['esito'] == 'Aperta']
+    realized = float(done['profitto'].sum())
+    locked = float(pending['stake'].sum())
+    total = float(capital) + realized
+    return {'total': total, 'available': total - locked,
+            'locked': locked, 'pending': len(pending)}
+
+
+def max_drawdown(bets, capital=0.0):
+    """Drawdown del solo betting: NON comprende spese pagate esternamente."""
     events = []
-    for _, r in bets[bets['esito'].isin(['Vinta','Persa','Void'])].iterrows():
-        if pd.notna(r['data']):
-            events.append((r['data'], float(r['profitto'])))
-    for _, r in costs.iterrows():
-        if pd.notna(r['data']):
-            events.append((r['data'], -float(r['importo'])))
-    events.sort(key=lambda x: x[0])
-    bal = float(capital)
-    peak = bal
-    dd = 0.0
-    for _, p in events:
-        bal += p
-        peak = max(peak, bal)
-        dd = max(dd, peak - bal)
-    return dd
+    for _, row in bets[bets['esito'].isin(['Vinta', 'Persa', 'Cashout', 'Void'])].iterrows():
+        if pd.notna(row['data']):
+            events.append((row['data'], int(row['id']), float(row['profitto'])))
+    events.sort(key=lambda x: (x[0], x[1]))
+    balance = float(capital)
+    peak = balance
+    drawdown = 0.0
+    for _, _, profit in events:
+        balance += profit
+        peak = max(peak, balance)
+        drawdown = max(drawdown, peak - balance)
+    return drawdown
+
+
+def strategy_performance(bets):
+    """Mostra rendimento per strategia; giocate precedenti restano Non classificate."""
+    view = enrich_bets(bets)
+    columns = ['Strategia', 'Giocate chiuse', 'Giocate aperte', 'Puntato €',
+               'Utile betting €', 'ROI betting %', 'Hit rate %', 'Cashout']
+    if view.empty:
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for strategy, part in view.groupby('strategia', sort=False):
+        result = metrics_for(part, pd.DataFrame(columns=COST_COLUMNS), 0)
+        rows.append({
+            'Strategia': strategy,
+            'Giocate chiuse': result['n_bets'],
+            'Giocate aperte': result['open_count'],
+            'Puntato €': round(result['total_staked'], 2),
+            'Utile betting €': round(result['betting_profit'], 2),
+            'ROI betting %': round(result['roi_bet'] * 100, 1),
+            'Hit rate %': round(result['hit'] * 100, 1) if result['won'] + result['lost'] else None,
+            'Cashout': result['cashouts'],
+        })
+    return pd.DataFrame(rows, columns=columns).sort_values('Utile betting €', ascending=False)
+
+
+def selections_performance(bets):
+    """Controllo sulle selezioni delle multiple, solo per quelle con esito registrato.
+
+    Non confondere le selezioni individuali con le scommesse: le doppie
+    contano sempre UNA sola volta nei KPI economici.
+    """
+    view = enrich_bets(bets)
+    rows = []
+    for _, r in view[view['tipo'] == 'Multipla'].iterrows():
+        for leg in (1, 2):
+            result = r.get(f'esito_{leg}')
+            event = r.get(f'evento_{leg}', '')
+            if result in ('Vinta', 'Persa', 'Void') and str(event or '').strip():
+                rows.append({'Esito': result, 'Evento': str(event),
+                             'Scommessa ID': int(r['id']),
+                             'Selezione': leg,
+                             'Strategia': r['strategia']})
+    if not rows:
+        return {'total': 0, 'won': 0, 'lost': 0, 'void': 0, 'hit': None}
+    won = sum(r['Esito'] == 'Vinta' for r in rows)
+    lost = sum(r['Esito'] == 'Persa' for r in rows)
+    void = sum(r['Esito'] == 'Void' for r in rows)
+    return {'total': len(rows), 'won': won, 'lost': lost, 'void': void,
+            'hit': (won / (won + lost)) if won + lost else None}
 
 
 def export_excel(bets, costs, config):
+    """Backup mantiene la colonna note originale con metadati incorporati."""
     out = BytesIO()
+    enriched = enrich_bets(bets)
     with pd.ExcelWriter(out, engine='openpyxl') as writer:
-        bets.to_excel(writer, sheet_name='GIOCATE', index=False)
+        enriched.to_excel(writer, sheet_name='GIOCATE', index=False)
         costs.to_excel(writer, sheet_name='SPESE', index=False)
         pd.DataFrame([config]).to_excel(writer, sheet_name='CONFIG', index=False)
     out.seek(0)
@@ -468,16 +598,45 @@ def years_available(bets, costs):
 
 MONTHS = [(1,'GEN'),(2,'FEB'),(3,'MAR'),(4,'APR'),(5,'MAG'),(6,'GIU'),(7,'LUG'),(8,'AGO'),(9,'SET'),(10,'OTT'),(11,'NOV'),(12,'DIC')]
 
+def require_optional_password():
+    """Protezione opzionale: per app pubbliche impostare app_password nei Secrets."""
+    try:
+        secret = str(st.secrets.get('app_password', '')).strip()
+    except Exception:
+        secret = ''
+    if not secret:
+        st.sidebar.warning(
+            "Accesso senza password interna: se l’app è pubblica, "
+            'imposta app_password nei Secrets oppure rendila privata.'
+        )
+        return
+    if st.session_state.get('bm2_authenticated'):
+        return
+    st.title('Betting Manager - Accesso')
+    supplied = st.text_input('Password', type='password', key='bm2_password')
+    if st.button('Accedi', type='primary'):
+        if hmac.compare_digest(supplied, secret):
+            st.session_state['bm2_authenticated'] = True
+            st.rerun()
+        st.error('Password non corretta.')
+    st.stop()
+
+
+require_optional_password()
 bets = load_bets()
 costs = load_costs()
 config = load_config()
 capital = float(config.get('capitale_iniziale', 1000.0))
 
-st.sidebar.markdown('## BETTING MANAGER')
-st.sidebar.caption('Performance · Bankroll · Costi')
+st.sidebar.markdown('## BETTING MANAGER V2 TEST')
+st.sidebar.caption('Versione di prova · Originale invariato')
 page = st.sidebar.radio('Menu', ['Riepilogo','Mese','Nuova giocata','Nuova spesa','Storico','Impostazioni'], label_visibility='collapsed')
 st.sidebar.divider()
 st.sidebar.caption("Archivio: **Supabase Cloud**")
+if _test_writes_active():
+    st.sidebar.warning('TEST: scritture ABILITATE. Usare un database di prova.')
+else:
+    st.sidebar.info('TEST: SOLA LETTURA. Nessun salvataggio sul database.')
 
 if page == 'Riepilogo':
     c1, c2 = st.columns([5,1])
@@ -487,35 +646,56 @@ if page == 'Riepilogo':
     by = bets[pd.to_datetime(bets['data'], errors='coerce').dt.year == year].copy() if len(bets) else bets.copy()
     cy = costs[pd.to_datetime(costs['data'], errors='coerce').dt.year == year].copy() if len(costs) else costs.copy()
     m = metrics_for(by, cy, capital)
-    dd = max_drawdown(by, cy, capital)
+    dd = max_drawdown(by, capital)
+    snapshot = bankroll_snapshot(bets, capital, date(year, 12, 31))
 
     cols = st.columns(7)
     with cols[0]: kpi_card('Totale giocato', fmt_eur(m['total_staked']), f"{m['n_bets']} giocate")
     with cols[1]: kpi_card('Totale incassato', fmt_eur(m['total_return']), f"Vinte: {m['won']}")
     with cols[2]: kpi_card('Utile betting', fmt_eur(m['betting_profit']), f"ROI {fmt_pct(m['roi_bet'])}", 'pos' if m['betting_profit'] >= 0 else 'neg')
     with cols[3]: kpi_card('Costi / abbonamenti', fmt_eur(m['total_costs']), f"{len(cy)} costi")
-    with cols[4]: kpi_card('Utile netto reale', fmt_eur(m['net_profit']), f"ROI netto {fmt_pct(m['roi_net'])}", 'pos' if m['net_profit'] >= 0 else 'neg')
+    with cols[4]: kpi_card('Risultato complessivo', fmt_eur(m['net_profit']), 'Betting - costi software', 'pos' if m['net_profit'] >= 0 else 'neg')
     with cols[5]: kpi_card('Quota media', f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-', 'Media giocate chiuse')
     with cols[6]: kpi_card('Hit rate', fmt_pct(m['hit']), f"{m['won']} vinte / {m['lost']} perse")
+
+    extra = st.columns(3)
+    with extra[0]:
+        kpi_card('Bankroll betting', fmt_eur(snapshot['total']), 'Costi software ESCLUSI')
+    with extra[1]:
+        kpi_card('Disponibile per giocare', fmt_eur(snapshot['available']),
+                 f"Impegnato in aperte: {fmt_eur(snapshot['locked'])}")
+    with extra[2]:
+        kpi_card('Max drawdown betting', fmt_eur(dd), 'Esclusi gli abbonamenti')
+    if year < date.today().year:
+        st.caption("I saldi storici usano la data della giocata: non essendo registrata "
+                   "la data di liquidazione, rappresentano una ricostruzione approssimata.")
 
     monthly_rows = []
     for n, lab in MONTHS:
         bm = by[pd.to_datetime(by['data'], errors='coerce').dt.month == n].copy()
         cm = cy[pd.to_datetime(cy['data'], errors='coerce').dt.month == n].copy()
         mm = metrics_for(bm, cm, 0)
-        monthly_rows.append({'Mese':lab,'Utile netto':mm['net_profit'],'Giocate':mm['n_bets'],'Quota media':mm['avg_odds']})
+        monthly_rows.append({
+            'Mese': lab,
+            'Utile betting': mm['betting_profit'],
+            'Costi software': mm['total_costs'],
+            'Utile netto': mm['net_profit'],
+            'Giocate': mm['n_bets'],
+            'Quota media': mm['avg_odds'],
+        })
     monthly_df = pd.DataFrame(monthly_rows)
 
     left, right = st.columns([1.6,1], gap='large')
     with left:
         st.subheader('Andamento utile netto')
-        chart_df = monthly_df.set_index('Mese')[['Utile netto']].cumsum()
+        chart_df = monthly_df.set_index('Mese')[['Utile betting', 'Costi software', 'Utile netto']].cumsum()
         st.line_chart(chart_df, height=320)
+        st.caption('Serie cumulative: costi mostrati separatamente e non detratti dal bankroll.')
     with right:
         st.subheader(f'Riepilogo anno {year}')
         summary = pd.DataFrame({
-            'Voce':['Capitale iniziale','Totale giocato','Totale incassato','Utile betting','Costi / abbonamenti','Utile netto reale','ROI betting','ROI netto','Quota media','Hit rate','Bankroll finale'],
-            'Valore':[fmt_eur(capital),fmt_eur(m['total_staked']),fmt_eur(m['total_return']),fmt_eur(m['betting_profit']),fmt_eur(m['total_costs']),fmt_eur(m['net_profit']),fmt_pct(m['roi_bet']),fmt_pct(m['roi_net']),f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-',fmt_pct(m['hit']),fmt_eur(m['bankroll'])]
+            'Voce':['Capitale iniziale','Totale giocato','Totale incassato','Utile betting','Costi software esterni','Risultato complessivo','ROI betting','Quota media','Hit rate','Cashout','Bankroll betting fine periodo','Disponibile (aperte escluse)'],
+            'Valore':[fmt_eur(capital),fmt_eur(m['total_staked']),fmt_eur(m['total_return']),fmt_eur(m['betting_profit']),fmt_eur(m['total_costs']),fmt_eur(m['net_profit']),fmt_pct(m['roi_bet']),f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-',fmt_pct(m['hit']),str(m['cashouts']),fmt_eur(snapshot['total']),fmt_eur(snapshot['available'])]
         })
         st.dataframe(summary, hide_index=True, use_container_width=True, height=410)
 
@@ -525,9 +705,18 @@ if page == 'Riepilogo':
         for j in range(6):
             r = monthly_df.iloc[start+j]
             with rowcols[j]:
-                tone = 'kpi-pos' if r['Utile netto'] >= 0 else 'kpi-neg'
-                quota_txt = f"{float(r['Quota media']):.2f}" if float(r['Quota media'] or 0) > 0 else '-'
-                st.markdown(f'''<div class="month-card"><div class="month-name">{r['Mese']}</div><div class="month-profit {tone}">{fmt_eur(r['Utile netto'])}</div><div class="month-meta">{int(r['Giocate'])} giocate</div><div class="month-meta">Quota {quota_txt}</div></div>''', unsafe_allow_html=True)
+                tone = 'kpi-pos' if r['Utile betting'] >= 0 else 'kpi-neg'
+                st.markdown(
+                    f'''<div class="month-card"><div class="month-name">{r['Mese']}</div>
+                    <div class="month-profit {tone}">Betting {fmt_eur(r['Utile betting'])}</div>
+                    <div class="month-meta">Costi {fmt_eur(r['Costi software'])}</div>
+                    <div class="month-meta"><b>Netto {fmt_eur(r['Utile netto'])}</b></div>
+                    <div class="month-meta">{int(r['Giocate'])} giocate</div></div>''',
+                    unsafe_allow_html=True,
+                )
+    st.subheader('Performance per strategia')
+    st.caption('Gli abbonamenti non vengono assegnati a una strategia: questa tabella mostra il solo betting.')
+    st.dataframe(strategy_performance(by), hide_index=True, use_container_width=True)
 
 
 
@@ -545,13 +734,30 @@ elif page == 'Mese':
     with cols[1]: kpi_card('Incassato', fmt_eur(m['total_return']))
     with cols[2]: kpi_card('Utile betting', fmt_eur(m['betting_profit']), fmt_pct(m['roi_bet']), 'pos' if m['betting_profit']>=0 else 'neg')
     with cols[3]: kpi_card('Costi', fmt_eur(m['total_costs']))
-    with cols[4]: kpi_card('Utile netto', fmt_eur(m['net_profit']), fmt_pct(m['roi_net']), 'pos' if m['net_profit']>=0 else 'neg')
+    with cols[4]: kpi_card('Risultato complessivo', fmt_eur(m['net_profit']), 'Betting meno costi esterni', 'pos' if m['net_profit']>=0 else 'neg')
     with cols[5]: kpi_card('Hit rate', fmt_pct(m['hit']), f"Quota media {m['avg_odds']:.2f}" if m['avg_odds'] else 'Quota media -')
+    st.subheader('Performance delle strategie')
+    st.caption('Il ROI betting esclude i costi software. Lo storico non etichettato resta Non classificata.')
+    st.dataframe(strategy_performance(bm), hide_index=True, use_container_width=True)
+    stats_selections = selections_performance(bm)
+    if stats_selections['total']:
+        st.caption(
+            f"Multiple: {stats_selections['won']} selezioni vinte, "
+            f"{stats_selections['lost']} perse e {stats_selections['void']} void "
+            f"({stats_selections['total']} selezioni registrate). "
+            "Il conteggio non cambia il numero delle giocate."
+        )
     st.subheader('Giocate del mese')
-    if bm.empty: st.info('Nessuna giocata nel mese selezionato.')
+    if bm.empty:
+        st.info('Nessuna giocata nel mese selezionato.')
     else:
-        show = bm.sort_values('data', ascending=False).copy(); show['data'] = pd.to_datetime(show['data'], errors='coerce').dt.strftime('%d/%m/%Y')
-        st.dataframe(show[['data','descrizione','tipo','quota','stake','esito','ritorno','profitto','note']], hide_index=True, use_container_width=True)
+        show = enrich_bets(bm).sort_values('data', ascending=False).copy()
+        show['data'] = pd.to_datetime(show['data'], errors='coerce').dt.strftime('%d/%m/%Y')
+        st.dataframe(
+            show[['data','descrizione','strategia','tipo','quota','stake',
+                  'esito','ritorno','profitto','esito_1','esito_2','note_leggibili']],
+            hide_index=True, use_container_width=True,
+        )
     st.subheader('Costi del mese')
     if cm.empty: st.info('Nessun costo nel mese selezionato.')
     else:
@@ -563,6 +769,8 @@ elif page == 'Nuova giocata':
     st.caption('Singola: un evento. Multipla: inserisci separatamente le due selezioni; nello storico resta una sola giocata.')
 
     tipo = st.radio('Tipo giocata', ['Multipla','Singola'], horizontal=True, key='new_bet_type')
+    strategy = st.selectbox('Strategia', STRATEGIES, key='new_bet_strategy',
+                            help='Anche le vecchie giocate possono essere classificate dallo Storico.')
 
     c1, c2 = st.columns([1,1])
     with c1:
@@ -577,6 +785,8 @@ elif page == 'Nuova giocata':
             evento_1 = st.text_input('Scommessa', placeholder='Es. Inter - Roma · Over 2.5', key='single_event')
         with s2:
             quota_1 = st.number_input('Quota', min_value=1.00, value=1.70, step=0.01, key='single_odds')
+        leg_1 = st.selectbox('Esito della selezione', LEG_RESULTS, key='single_leg_result')
+        leg_2 = 'Non registrato'
         evento_2 = ''
         quota_2 = 0.0
         odds = float(quota_1)
@@ -589,6 +799,8 @@ elif page == 'Nuova giocata':
         with a2:
             quota_1 = st.number_input('Quota 1', min_value=1.00, value=1.30, step=0.01, key='multi_odds_1')
 
+        leg_1 = st.selectbox('Esito prima selezione', LEG_RESULTS, key='multi_leg_1')
+
         st.markdown('### Seconda scommessa')
         b1, b2 = st.columns([3,1])
         with b1:
@@ -596,6 +808,7 @@ elif page == 'Nuova giocata':
         with b2:
             quota_2 = st.number_input('Quota 2', min_value=1.00, value=1.30, step=0.01, key='multi_odds_2')
 
+        leg_2 = st.selectbox('Esito seconda selezione', LEG_RESULTS, key='multi_leg_2')
         odds = float(quota_1) * float(quota_2)
         desc_parts = [x.strip() for x in [evento_1, evento_2] if x.strip()]
         desc = ' + '.join(desc_parts)
@@ -631,15 +844,19 @@ elif page == 'Nuova giocata':
             st.error('Inserisci tutte le scommesse prima di salvare.')
         else:
             row = {
-                'id': next_id(bets), 'data': pd.Timestamp(d), 'descrizione': desc,
+                'data': pd.Timestamp(d), 'descrizione': desc,
                 'tipo': tipo, 'quota': float(odds), 'stake': float(stake), 'esito': result,
-                'ritorno': float(preview_ret), 'profitto': float(preview_profit), 'note': note.strip(),
+                'ritorno': float(preview_ret), 'profitto': float(preview_profit),
+                'note': pack_bet_note(note.strip(), strategy, leg_1, leg_2),
                 'evento_1': evento_1.strip(), 'quota_1': float(quota_1),
                 'evento_2': evento_2.strip(), 'quota_2': float(quota_2)
             }
-            bets = pd.concat([bets, pd.DataFrame([row])], ignore_index=True)
-            save_bets(bets)
-            st.success(f'Giocata salvata. Quota {odds:.2f} · Profitto {fmt_eur(preview_profit)}')
+            try:
+                _sb_insert('giocate', _bet_payload(row))
+            except Exception as exc:
+                st.error(f'Impossibile salvare la giocata: {exc}')
+            else:
+                st.success(f'Giocata salvata. Quota {odds:.2f} · Profitto {fmt_eur(preview_profit)}')
 
 elif page == 'Nuova spesa':
     st.markdown('''<div class="app-header"><div class="app-eyebrow">COSTI</div><div class="app-header-title">Nuova spesa / abbonamento</div><div class="app-header-sub">Registra i costi collegati all’attività betting.</div></div>''', unsafe_allow_html=True)
@@ -656,10 +873,13 @@ elif page == 'Nuova spesa':
             note = st.text_input('Note', placeholder='Facoltative')
         submitted = st.form_submit_button('Salva spesa', type='primary', use_container_width=True)
     if submitted:
-        row = {'id':next_id(costs),'data':pd.Timestamp(d),'servizio':servizio.strip(),'categoria':categoria,'importo':float(importo),'periodicita':periodicita,'note':note.strip()}
-        costs = pd.concat([costs, pd.DataFrame([row])], ignore_index=True)
-        save_costs(costs)
-        st.success('Spesa salvata.')
+        row = {'data':pd.Timestamp(d),'servizio':servizio.strip(),'categoria':categoria,'importo':float(importo),'periodicita':periodicita,'note':note.strip()}
+        try:
+            _sb_insert('spese', _cost_payload(row))
+        except Exception as exc:
+            st.error(f'Impossibile salvare la spesa: {exc}')
+        else:
+            st.success('Spesa salvata.')
 
 elif page == 'Storico':
     st.markdown('''<div class="app-header"><div class="app-eyebrow">ARCHIVIO</div><div class="app-header-title">Storico</div><div class="app-header-sub">Consulta, modifica o elimina le registrazioni salvate.</div></div>''', unsafe_allow_html=True)
@@ -676,9 +896,14 @@ elif page == 'Storico':
                 fb = fb[pd.to_datetime(fb['data'], errors='coerce').dt.year == int(fy)]
 
             fb = fb.sort_values('data', ascending=False).copy()
-            fb_view = fb.copy()
+            fb_view = enrich_bets(fb)
             fb_view['data'] = pd.to_datetime(fb_view['data'], errors='coerce').dt.strftime('%d/%m/%Y')
-            st.dataframe(fb_view, hide_index=True, use_container_width=True, height=400)
+            st.dataframe(
+                fb_view[['id','data','descrizione','strategia','tipo','quota','stake',
+                         'esito','ritorno','profitto','evento_1','quota_1','esito_1',
+                         'evento_2','quota_2','esito_2','note_leggibili']],
+                hide_index=True, use_container_width=True, height=400,
+            )
 
             st.divider()
             st.subheader('Modifica giocata salvata')
@@ -704,6 +929,7 @@ elif page == 'Storico':
 
             current = bets[bets['id'] == int(selected_id)].iloc[0]
             sid = int(selected_id)
+            cur_strategy, cur_leg_1, cur_leg_2, cur_clean_note = split_bet_note(current.get('note'))
 
             # Dati delle singole selezioni, disponibili per le nuove giocate.
             cur_evento_1 = str(current.get('evento_1', '') or '')
@@ -775,10 +1001,51 @@ elif page == 'Storico':
                 help='Si abilita solo con esito Cashout.'
             )
 
+            edit_strategy = st.selectbox(
+                'Strategia',
+                STRATEGIES,
+                index=STRATEGIES.index(cur_strategy),
+                key=f'edit_strategy_{sid}',
+            )
+            with st.expander('Dettaglio selezioni della giocata', expanded=False):
+                sel_1, odd_1 = st.columns([3, 1])
+                with sel_1:
+                    edit_evento_1 = st.text_input('Prima selezione', value=cur_evento_1,
+                                                 key=f'edit_evento_1_{sid}')
+                with odd_1:
+                    edit_quota_1 = st.number_input('Quota prima selezione',
+                                                  min_value=0.0, value=cur_quota_1,
+                                                  step=0.01, key=f'edit_quota_1_{sid}')
+                edit_leg_1 = st.selectbox('Esito prima selezione', LEG_RESULTS,
+                                          index=LEG_RESULTS.index(cur_leg_1),
+                                          key=f'edit_leg_1_{sid}')
+                if edit_type == 'Multipla':
+                    sel_2, odd_2 = st.columns([3, 1])
+                    with sel_2:
+                        edit_evento_2 = st.text_input('Seconda selezione', value=cur_evento_2,
+                                                     key=f'edit_evento_2_{sid}')
+                    with odd_2:
+                        edit_quota_2 = st.number_input('Quota seconda selezione',
+                                                      min_value=0.0, value=cur_quota_2,
+                                                      step=0.01, key=f'edit_quota_2_{sid}')
+                    edit_leg_2 = st.selectbox('Esito seconda selezione', LEG_RESULTS,
+                                              index=LEG_RESULTS.index(cur_leg_2),
+                                              key=f'edit_leg_2_{sid}')
+                    if edit_quota_1 > 0 and edit_quota_2 > 0:
+                        theoretical = edit_quota_1 * edit_quota_2
+                        if abs(theoretical - edit_odds) > 0.02:
+                            st.caption(
+                                f'Quote delle selezioni: prodotto {theoretical:.2f}. '
+                                f'Quota reale registrata: {edit_odds:.2f}. '
+                                'La quota reale non viene modificata automaticamente.'
+                            )
+                else:
+                    edit_evento_2, edit_quota_2, edit_leg_2 = '', 0.0, 'Non registrato'
+
             edit_note = st.text_input(
                 'Note',
-                value=str(current['note'] or ''),
-                key=f'edit_note_{sid}'
+                value=cur_clean_note,
+                key=f'edit_note_{sid}',
             )
 
             if edit_result == 'Vinta':
@@ -799,19 +1066,29 @@ elif page == 'Storico':
             ep2.metric('Profitto calcolato', fmt_eur(edit_profit))
 
             if st.button('Salva modifiche', type='primary', use_container_width=True, key=f'save_edit_{sid}'):
-                mask = bets['id'] == sid
-                bets.loc[mask, 'data'] = pd.Timestamp(edit_date)
-                bets.loc[mask, 'descrizione'] = edit_desc.strip()
-                bets.loc[mask, 'tipo'] = edit_type
-                bets.loc[mask, 'quota'] = float(edit_odds)
-                bets.loc[mask, 'stake'] = float(edit_stake)
-                bets.loc[mask, 'esito'] = edit_result
-                bets.loc[mask, 'ritorno'] = float(edit_ret)
-                bets.loc[mask, 'profitto'] = float(edit_profit)
-                bets.loc[mask, 'note'] = edit_note.strip()
-                save_bets(bets)
-                st.success('Giocata aggiornata correttamente.')
-                st.rerun()
+                updated = current.to_dict()
+                updated.update({
+                    'data': pd.Timestamp(edit_date),
+                    'descrizione': edit_desc.strip(),
+                    'tipo': edit_type,
+                    'quota': float(edit_odds),
+                    'stake': float(edit_stake),
+                    'esito': edit_result,
+                    'ritorno': float(edit_ret),
+                    'profitto': float(edit_profit),
+                    'note': pack_bet_note(edit_note, edit_strategy, edit_leg_1, edit_leg_2),
+                    'evento_1': edit_evento_1.strip(),
+                    'quota_1': float(edit_quota_1),
+                    'evento_2': edit_evento_2.strip(),
+                    'quota_2': float(edit_quota_2),
+                })
+                try:
+                    _sb_update('giocate', sid, _bet_payload(updated))
+                except Exception as exc:
+                    st.error(f'Impossibile aggiornare la giocata: {exc}')
+                else:
+                    st.success('Giocata aggiornata correttamente.')
+                    st.rerun()
 
             st.divider()
             st.subheader('Elimina giocata')
@@ -827,10 +1104,13 @@ elif page == 'Storico':
                 use_container_width=True,
                 key=f'delete_bet_{sid}'
             ):
-                bets = bets[bets['id'] != sid].copy()
-                save_bets(bets)
-                st.success('Giocata eliminata.')
-                st.rerun()
+                try:
+                    _sb_delete('giocate', sid)
+                except Exception as exc:
+                    st.error(f'Impossibile eliminare la giocata: {exc}')
+                else:
+                    st.success('Giocata eliminata.')
+                    st.rerun()
 
     with tab2:
         if costs.empty:
@@ -932,16 +1212,22 @@ elif page == 'Storico':
                 use_container_width=True,
                 key=f'save_cost_edit_{cost_sid}'
             ):
-                mask = costs['id'] == cost_sid
-                costs.loc[mask, 'data'] = pd.Timestamp(edit_cost_date)
-                costs.loc[mask, 'servizio'] = edit_service.strip()
-                costs.loc[mask, 'categoria'] = edit_category
-                costs.loc[mask, 'importo'] = float(edit_amount)
-                costs.loc[mask, 'periodicita'] = edit_periodicity
-                costs.loc[mask, 'note'] = edit_cost_note.strip()
-                save_costs(costs)
-                st.success('Spesa / abbonamento aggiornata correttamente.')
-                st.rerun()
+                updated_cost = current_cost.to_dict()
+                updated_cost.update({
+                    'data': pd.Timestamp(edit_cost_date),
+                    'servizio': edit_service.strip(),
+                    'categoria': edit_category,
+                    'importo': float(edit_amount),
+                    'periodicita': edit_periodicity,
+                    'note': edit_cost_note.strip(),
+                })
+                try:
+                    _sb_update('spese', cost_sid, _cost_payload(updated_cost))
+                except Exception as exc:
+                    st.error(f'Impossibile aggiornare la spesa: {exc}')
+                else:
+                    st.success('Spesa / abbonamento aggiornata correttamente.')
+                    st.rerun()
 
             st.divider()
             st.subheader('Elimina spesa / abbonamento')
@@ -958,10 +1244,13 @@ elif page == 'Storico':
                 use_container_width=True,
                 key=f'delete_cost_{cost_sid}'
             ):
-                costs = costs[costs['id'] != cost_sid].copy()
-                save_costs(costs)
-                st.success('Spesa / abbonamento eliminata.')
-                st.rerun()
+                try:
+                    _sb_delete('spese', cost_sid)
+                except Exception as exc:
+                    st.error(f'Impossibile eliminare la spesa: {exc}')
+                else:
+                    st.success('Spesa / abbonamento eliminata.')
+                    st.rerun()
 
 else:
     st.markdown('''<div class="app-header"><div class="app-eyebrow">CONFIGURAZIONE</div><div class="app-header-title">Impostazioni</div><div class="app-header-sub">Capitale iniziale, archivio e backup.</div></div>''', unsafe_allow_html=True)
@@ -975,4 +1264,5 @@ else:
     st.download_button('Scarica backup Excel', data=export_excel(bets,costs,config), file_name=f'Betting_Manager_Backup_{date.today().isoformat()}.xlsx', mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', use_container_width=True)
     st.divider()
     st.success('Archivio Supabase Cloud attivo.')
-    st.caption('Giocate, spese e configurazione vengono salvate direttamente online su Supabase.')
+    st.info('V2 TEST parte in sola lettura. Per provare scritture mirate, configura un database Supabase di test e attiva bm_v2_enable_writes nei Secrets.')
+    st.caption('Le strategie e gli esiti delle selezioni vengono codificati in modo leggibile nella colonna note già esistente, senza migrazioni del database.')
