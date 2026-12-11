@@ -8,6 +8,7 @@ import requests
 from pathlib import Path
 from datetime import date
 from io import BytesIO
+from betting_recurring import sync_recurring_costs, save_subscription
 
 st.set_page_config(page_title='Betting Manager', page_icon='📊', layout='wide')
 
@@ -627,96 +628,199 @@ def require_optional_password():
 require_optional_password()
 bets = load_bets()
 costs = load_costs()
+subscription_error = None
+subscriptions = []
+try:
+    subscriptions, new_recurring_rows = sync_recurring_costs(
+        costs, _sb_select, _sb_insert, _sb_update, normalize_costs
+    )
+    if new_recurring_rows:
+        costs = load_costs()
+except Exception as exc:
+    subscription_error = f"{type(exc).__name__}: {exc}"
 config = load_config()
 capital = float(config.get('capitale_iniziale', 1000.0))
 
-st.sidebar.markdown('## BETTING MANAGER V2')
+st.sidebar.markdown('## BETTRACK')
 st.sidebar.caption('Performance · Bankroll · Costi')
 page = st.sidebar.radio('Menu', ['Riepilogo','Mese','Nuova giocata','Nuova spesa','Storico','Impostazioni'], label_visibility='collapsed')
 st.sidebar.divider()
 st.sidebar.caption("Archivio: **Supabase Cloud**")
 
+if subscription_error:
+    st.warning(f"Rinnovi non completamente aggiornati: {subscription_error}. Verifica le spese prima di procedere.")
+
 if page == 'Riepilogo':
-    c1, c2 = st.columns([5,1])
-    with c1: st.title('Riepilogo annuale')
-    with c2: year = st.selectbox('Anno', years_available(bets, costs), index=0)
+    st.markdown("""
+    <style>
+    .home-heading{font-size:2rem;font-weight:850;letter-spacing:-.04em;color:#162842;margin:0}
+    .home-desc{color:#8190a4;font-size:.84rem;margin:0 0 1.1rem}
+    .home-label{font-size:.77rem;letter-spacing:.015em;color:#7a8aa0;font-weight:650}
+    .home-number{font-size:clamp(1.3rem,2.1vw,1.9rem);font-weight:850;letter-spacing:-.04em;color:#142744;margin:.45rem 0}
+    .home-positive{color:#13946b!important}.home-negative{color:#d1535b!important}
+    .home-kpi{background:white;border:1px solid #e4e9f1;border-radius:13px;padding:17px 15px;min-height:122px}
+    .home-accent{border-top:3px solid #5b7df0}
+    .home-bankroll{background:linear-gradient(115deg,#182e53,#28508d);border-radius:13px;padding:19px 24px;color:white;margin:15px 0 24px}
+    .home-bankroll-title{font-size:.82rem;color:#c6d6ee}
+    .home-bankroll-amount{font-size:2rem;font-weight:850;letter-spacing:-.03em}
+    .home-section{font-size:1.13rem;font-weight:800;margin:18px 0 5px;color:#213653}
+    .home-white{background:white;border:1px solid #e4e9f1;border-radius:13px;padding:16px;margin-bottom:12px}
+    .home-month{background:white;border:1px solid #e4e9f1;border-radius:12px;padding:13px 15px;min-height:132px}
+    .home-month-name{font-size:.83rem;font-weight:750;color:#354861}
+    .home-month-net{font-size:1.35rem;font-weight:830;margin:6px 0}
+    .home-month-small{color:#8190a3;font-size:.76rem;margin-top:3px}
+    .home-sum-title{font-size:.72rem;text-transform:uppercase;letter-spacing:.09em;color:#8492a8;font-weight:800}
+    .home-summary-row{display:flex;justify-content:space-between;font-size:.85rem;padding:8px 0;border-bottom:1px solid #edf1f5;gap:8px}
+    .home-summary-row span{color:#77859b}.home-summary-row strong{color:#243751}
+    </style>
+    """, unsafe_allow_html=True)
 
-    by = bets[pd.to_datetime(bets['data'], errors='coerce').dt.year == year].copy() if len(bets) else bets.copy()
-    cy = costs[pd.to_datetime(costs['data'], errors='coerce').dt.year == year].copy() if len(costs) else costs.copy()
+    head, selector = st.columns([5, 1.15], vertical_alignment="center")
+    with head:
+        st.markdown('<div class="app-eyebrow">DASHBOARD / PANORAMICA</div><div class="home-heading">La tua Home</div><div class="home-desc">Andamento economico e performance delle strategie</div>', unsafe_allow_html=True)
+    with selector:
+        available = years_available(bets, costs)
+        years = [str(y) for y in available] + ["Tutti gli anni"]
+        choice = st.selectbox("Periodo", years, index=0, key="home_year")
+    year = None if choice == "Tutti gli anni" else int(choice)
+    by = bets.copy() if year is None else bets[pd.to_datetime(bets["data"], errors="coerce").dt.year == year].copy()
+    cy = costs.copy() if year is None else costs[pd.to_datetime(costs["data"], errors="coerce").dt.year == year].copy()
     m = metrics_for(by, cy, capital)
-    dd = max_drawdown(by, capital)
-    snapshot = bankroll_snapshot(bets, capital, date(year, 12, 31))
+    snapshot = bankroll_snapshot(bets, capital, date(year, 12, 31) if year is not None else None)
 
-    cols = st.columns(7)
-    with cols[0]: kpi_card('Totale giocato', fmt_eur(m['total_staked']), f"{m['n_bets']} giocate")
-    with cols[1]: kpi_card('Totale incassato', fmt_eur(m['total_return']), f"Vinte: {m['won']}")
-    with cols[2]: kpi_card('Utile betting', fmt_eur(m['betting_profit']), f"ROI {fmt_pct(m['roi_bet'])}", 'pos' if m['betting_profit'] >= 0 else 'neg')
-    with cols[3]: kpi_card('Costi / abbonamenti', fmt_eur(m['total_costs']), f"{len(cy)} costi")
-    with cols[4]: kpi_card('Risultato complessivo', fmt_eur(m['net_profit']), 'Betting - costi software', 'pos' if m['net_profit'] >= 0 else 'neg')
-    with cols[5]: kpi_card('Quota media', f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-', 'Media giocate chiuse')
-    with cols[6]: kpi_card('Hit rate', fmt_pct(m['hit']), f"{m['won']} vinte / {m['lost']} perse")
+    values = [
+        ("Totale giocato", fmt_eur(m["total_staked"]), "Volume delle puntate", ""),
+        ("Totale incassato", fmt_eur(m["total_return"]), "Ritorni delle giocate", ""),
+        ("Utile betting", fmt_eur(m["betting_profit"]), "Prima degli abbonamenti", "home-positive" if m["betting_profit"] >= 0 else "home-negative"),
+        ("Costi software", fmt_eur(m["total_costs"]), "Costi complessivi", "home-negative"),
+        ("Risultato complessivo", fmt_eur(m["net_profit"]), "Netto dopo tutti i costi", "home-positive" if m["net_profit"] >= 0 else "home-negative"),
+    ]
+    for col, (label, amount, hint, tone) in zip(st.columns(5, gap="small"), values):
+        with col:
+            st.markdown(
+                f'<div class="home-kpi {"home-accent" if label == "Risultato complessivo" else ""}">'
+                f'<div class="home-label">{label}</div><div class="home-number {tone}">{amount}</div>'
+                f'<div class="home-month-small">{hint}</div></div>', unsafe_allow_html=True
+            )
+    st.markdown(
+        f'<div class="home-bankroll"><div class="home-bankroll-title">Bankroll betting · saldo fino al periodo selezionato</div>'
+        f'<div class="home-bankroll-amount">{fmt_eur(snapshot["total"])}</div>'
+        '<div style="font-size:.73rem;color:#bed0e9">I costi software sono pagati a parte e non vengono sottratti dal bankroll.</div></div>',
+        unsafe_allow_html=True
+    )
+    if year is not None and year < date.today().year:
+        st.caption("I saldi storici vengono ricostruiti utilizzando la data delle giocate registrate.")
 
-    extra = st.columns(3)
-    with extra[0]:
-        kpi_card('Bankroll betting', fmt_eur(snapshot['total']), 'Costi software ESCLUSI')
-    with extra[1]:
-        kpi_card('Disponibile per giocare', fmt_eur(snapshot['available']),
-                 f"Impegnato in aperte: {fmt_eur(snapshot['locked'])}")
-    with extra[2]:
-        kpi_card('Max drawdown betting', fmt_eur(dd), 'Esclusi gli abbonamenti')
-    if year < date.today().year:
-        st.caption("I saldi storici usano la data della giocata: non essendo registrata "
-                   "la data di liquidazione, rappresentano una ricostruzione approssimata.")
-
+    st.markdown('<div class="home-section">Andamento economico</div>', unsafe_allow_html=True)
+    st.caption("Barre: risultato netto mensile · Linea: risultato netto cumulato.")
     monthly_rows = []
-    for n, lab in MONTHS:
-        bm = by[pd.to_datetime(by['data'], errors='coerce').dt.month == n].copy()
-        cm = cy[pd.to_datetime(cy['data'], errors='coerce').dt.month == n].copy()
+    if year is None:
+        periods = sorted(set(
+            list(pd.to_datetime(by["data"], errors="coerce").dropna().dt.to_period("M")) +
+            list(pd.to_datetime(cy["data"], errors="coerce").dropna().dt.to_period("M"))
+        ))
+    else:
+        periods = [pd.Period(f"{year}-{month:02d}", freq="M") for month in range(1, 13)]
+    for period in periods:
+        bm = by[pd.to_datetime(by["data"], errors="coerce").dt.to_period("M") == period]
+        cm = cy[pd.to_datetime(cy["data"], errors="coerce").dt.to_period("M") == period]
         mm = metrics_for(bm, cm, 0)
         monthly_rows.append({
-            'Mese': lab,
-            'Utile betting': mm['betting_profit'],
-            'Costi software': mm['total_costs'],
-            'Utile netto': mm['net_profit'],
-            'Giocate': mm['n_bets'],
-            'Quota media': mm['avg_odds'],
+            "Periodo": str(period), "Mese": period.strftime("%b").capitalize(),
+            "Utile betting": mm["betting_profit"], "Costi": mm["total_costs"],
+            "Netto": mm["net_profit"], "Giocate": mm["n_bets"],
         })
-    monthly_df = pd.DataFrame(monthly_rows)
-
-    left, right = st.columns([1.6,1], gap='large')
+    monthly_df = pd.DataFrame(monthly_rows, columns=["Periodo", "Mese", "Utile betting", "Costi", "Netto", "Giocate"])
+    left, right = st.columns([1.8, 1], gap="medium")
     with left:
-        st.subheader('Andamento utile netto')
-        chart_df = monthly_df.set_index('Mese')[['Utile betting', 'Costi software', 'Utile netto']].cumsum()
-        st.line_chart(chart_df, height=320)
-        st.caption('Serie cumulative: costi mostrati separatamente e non detratti dal bankroll.')
+        st.markdown('<div class="home-white">', unsafe_allow_html=True)
+        if monthly_df.empty:
+            st.info("Non ci sono ancora dati per il periodo selezionato.")
+        else:
+            import altair as alt
+            graph = monthly_df.copy()
+            graph["Progressivo"] = graph["Netto"].cumsum()
+            base = alt.Chart(graph).encode(x=alt.X("Periodo:N", sort=None, title=None))
+            bars = base.mark_bar(size=24, cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+                y=alt.Y("Netto:Q", title="Netto mensile (€)"),
+                color=alt.condition("datum.Netto >= 0", alt.value("#30b48c"), alt.value("#e17b83")),
+                tooltip=["Periodo", alt.Tooltip("Netto:Q", format=".2f"), "Giocate:Q"]
+            )
+            line = base.mark_line(point=True, color="#547be9", strokeWidth=2.8).encode(
+                y=alt.Y("Progressivo:Q", title="Cumulato (€)"),
+                tooltip=["Periodo", alt.Tooltip("Progressivo:Q", format=".2f")]
+            )
+            st.altair_chart(
+                alt.layer(bars, line).resolve_scale(y="independent").properties(height=290),
+                use_container_width=True
+            )
+            st.caption("Verde = netto positivo · Rosso = netto negativo · Blu = cumulato")
+        st.markdown("</div>", unsafe_allow_html=True)
     with right:
-        st.subheader(f'Riepilogo anno {year}')
-        summary = pd.DataFrame({
-            'Voce':['Capitale iniziale','Totale giocato','Totale incassato','Utile betting','Costi software esterni','Risultato complessivo','ROI betting','Quota media','Hit rate','Cashout','Bankroll betting fine periodo','Disponibile (aperte escluse)'],
-            'Valore':[fmt_eur(capital),fmt_eur(m['total_staked']),fmt_eur(m['total_return']),fmt_eur(m['betting_profit']),fmt_eur(m['total_costs']),fmt_eur(m['net_profit']),fmt_pct(m['roi_bet']),f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-',fmt_pct(m['hit']),str(m['cashouts']),fmt_eur(snapshot['total']),fmt_eur(snapshot['available'])]
+        st.markdown(
+            '<div class="home-white"><div class="home-section" style="margin:0 0 12px">Riepilogo '
+            + (str(year) if year is not None else "complessivo") + '</div>'
+            '<div class="home-sum-title">Volumi</div>'
+            f'<div class="home-summary-row"><span>Numero giocate</span><strong>{m["n_bets"]}</strong></div>'
+            f'<div class="home-summary-row"><span>Totale giocato</span><strong>{fmt_eur(m["total_staked"])}</strong></div>'
+            f'<div class="home-summary-row"><span>Totale incassato</span><strong>{fmt_eur(m["total_return"])}</strong></div>'
+            '<div class="home-sum-title" style="margin-top:22px">Risultati</div>'
+            f'<div class="home-summary-row"><span>Utile betting</span><strong>{fmt_eur(m["betting_profit"])}</strong></div>'
+            f'<div class="home-summary-row"><span>Costi software</span><strong>{fmt_eur(m["total_costs"])}</strong></div>'
+            f'<div class="home-summary-row"><span>Risultato netto</span><strong>{fmt_eur(m["net_profit"])}</strong></div>'
+            '</div>', unsafe_allow_html=True
+        )
+    st.markdown('<div class="home-section">Performance mensile</div>', unsafe_allow_html=True)
+    st.caption("Netto, utile betting, costi e numero di scommesse per mese.")
+    if monthly_df.empty:
+        st.info("Ancora nessun mese da visualizzare.")
+    else:
+        display_months = monthly_df if year is not None else monthly_df.tail(12)
+        for start in range(0, len(display_months), 4):
+            cols = st.columns(4, gap="small")
+            for col, (_, item) in zip(cols, display_months.iloc[start:start+4].iterrows()):
+                with col:
+                    month_label = item["Mese"] if year is not None else item["Periodo"]
+                    tone = "home-positive" if item["Netto"] >= 0 else "home-negative"
+                    st.markdown(
+                        f'<div class="home-month"><div class="home-month-name">{month_label} '
+                        f'<span style="float:right;color:#9aa8b8;font-size:.7rem">{int(item["Giocate"])} giocate</span></div>'
+                        f'<div class="home-month-net {tone}">{fmt_eur(item["Netto"])}</div>'
+                        f'<div class="home-month-small">Betting: {fmt_eur(item["Utile betting"])}</div>'
+                        f'<div class="home-month-small">Costi: {fmt_eur(item["Costi"])}</div></div>',
+                        unsafe_allow_html=True
+                    )
+
+    st.markdown('<div class="home-section">Performance per strategia</div>', unsafe_allow_html=True)
+    st.caption("Le categorie PRE-MATCH, LIVE e ALTRO comprendono tutte le rispettive tipologie. "
+               "Le scommesse storiche senza categoria restano Non classificate. "
+               "Il ROI esclude gli abbonamenti.")
+    classified = enrich_bets(by)
+    strategy_rows = []
+    for category in ["PRE-MATCH", "LIVE", "ALTRO", "Non classificata"]:
+        subset = classified[classified["strategia"] == category]
+        result = metrics_for(subset, pd.DataFrame(columns=COST_COLUMNS), 0)
+        strategy_rows.append({
+            "Categoria": category,
+            "Giocate": result["n_bets"],
+            "Puntato €": round(result["total_staked"], 2),
+            "Quota media": round(result["avg_odds"], 2) if result["avg_odds"] else None,
+            "Hit rate %": round(result["hit"] * 100, 1) if result["won"] + result["lost"] else None,
+            "Utile betting €": round(result["betting_profit"], 2),
+            "ROI %": round(result["roi_bet"] * 100, 1) if result["total_staked"] else None,
         })
-        st.dataframe(summary, hide_index=True, use_container_width=True, height=410)
-
-    st.subheader('Performance mensile')
-    for start in [0,6]:
-        rowcols = st.columns(6)
-        for j in range(6):
-            r = monthly_df.iloc[start+j]
-            with rowcols[j]:
-                tone = 'kpi-pos' if r['Utile betting'] >= 0 else 'kpi-neg'
-                st.markdown(
-                    f'''<div class="month-card"><div class="month-name">{r['Mese']}</div>
-                    <div class="month-profit {tone}">Betting {fmt_eur(r['Utile betting'])}</div>
-                    <div class="month-meta">Costi {fmt_eur(r['Costi software'])}</div>
-                    <div class="month-meta"><b>Netto {fmt_eur(r['Utile netto'])}</b></div>
-                    <div class="month-meta">{int(r['Giocate'])} giocate</div></div>''',
-                    unsafe_allow_html=True,
-                )
-    st.subheader('Performance per strategia')
-    st.caption('Gli abbonamenti non vengono assegnati a una strategia: questa tabella mostra il solo betting.')
-    st.dataframe(strategy_performance(by), hide_index=True, use_container_width=True)
-
-
+    if not any(r["Giocate"] for r in strategy_rows[-1:]):
+        strategy_rows = strategy_rows[:3]
+    st.dataframe(
+        pd.DataFrame(strategy_rows), hide_index=True, use_container_width=True,
+        column_config={
+            "Puntato €": st.column_config.NumberColumn(format="%.2f €"),
+            "Quota media": st.column_config.NumberColumn(format="%.2f"),
+            "Hit rate %": st.column_config.NumberColumn(format="%.1f%%"),
+            "Utile betting €": st.column_config.NumberColumn(format="%.2f €"),
+            "ROI %": st.column_config.NumberColumn(format="%.1f%%"),
+        },
+    )
 
 elif page == 'Mese':
     st.markdown('''<div class="app-header"><div class="app-eyebrow">ANALISI MENSILE</div><div class="app-header-title">Dettaglio mensile</div><div class="app-header-sub">Giocate, rendimento e costi del periodo selezionato.</div></div>''', unsafe_allow_html=True)
