@@ -34,9 +34,15 @@ header[data-testid="stHeader"]{
     backdrop-filter:blur(10px);
 }
 section[data-testid="stSidebar"]{
-    background:#ffffff;
-    border-right:1px solid #e6ebf2;
+    background:#121e35!important;
+    border-right:1px solid #243955;
 }
+section[data-testid="stSidebar"] h2,
+section[data-testid="stSidebar"] h3,
+section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] label,
+section[data-testid="stSidebar"] span {color:#d9e3f2!important}
+section[data-testid="stSidebar"] [role="radiogroup"] label:hover {background:#283955!important}
 section[data-testid="stSidebar"] > div{
     padding-top:1rem;
 }
@@ -726,7 +732,7 @@ if page == 'Riepilogo':
         cm = cy[pd.to_datetime(cy["data"], errors="coerce").dt.to_period("M") == period]
         mm = metrics_for(bm, cm, 0)
         monthly_rows.append({
-            "Periodo": str(period), "Mese": period.strftime("%b").capitalize(),
+            "Periodo": str(period), "Mese": {1: "Gennaio", 2: "Febbraio", 3: "Marzo", 4: "Aprile", 5: "Maggio", 6: "Giugno", 7: "Luglio", 8: "Agosto", 9: "Settembre", 10: "Ottobre", 11: "Novembre", 12: "Dicembre"}[period.month],
             "Utile betting": mm["betting_profit"], "Costi": mm["total_costs"],
             "Netto": mm["net_profit"], "Giocate": mm["n_bets"],
         })
