@@ -63,6 +63,7 @@ class RecurringTests(unittest.TestCase):
 
     def test_cross_year_and_missed_months(self):
         db = FakeDB(original_cost())
+        sync(db, date(2026, 12, 12))  # attivazione
         subs, added = sync(db, date(2027, 3, 15))
         self.assertEqual(added, 3)
         self.assertEqual([x["data"] for x in db.rows["spese"]], [
@@ -101,8 +102,15 @@ class RecurringTests(unittest.TestCase):
 
     def test_quarterly_schedule(self):
         db = FakeDB(original_cost(periodicity="Trimestrale"))
+        sync(db, date(2026, 12, 11))  # attivazione
         self.assertEqual(sync(db, date(2027, 3, 15))[1], 1)
         self.assertEqual(db.rows["spese"][-1]["data"], "2027-03-10")
+
+    def test_legacy_record_does_not_create_past_costs_on_activation(self):
+        db = FakeDB(original_cost("2025-01-10"))
+        self.assertEqual(sync(db, date(2026, 12, 11))[1], 0)
+        self.assertEqual(len(db.rows["spese"]), 1)
+        self.assertEqual(sync(db, date(2027, 1, 10))[1], 1)
 
     def test_one_off_no_subscription(self):
         db = FakeDB(original_cost(periodicity="Una tantum"))
