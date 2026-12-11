@@ -618,35 +618,56 @@ if page == 'Riepilogo':
     by = bets[pd.to_datetime(bets['data'], errors='coerce').dt.year == year].copy() if len(bets) else bets.copy()
     cy = costs[pd.to_datetime(costs['data'], errors='coerce').dt.year == year].copy() if len(costs) else costs.copy()
     m = metrics_for(by, cy, capital)
-    dd = max_drawdown(by, cy, capital)
+    dd = max_drawdown(by, capital)
+    snapshot = bankroll_snapshot(bets, capital, date(year, 12, 31))
 
     cols = st.columns(7)
     with cols[0]: kpi_card('Totale giocato', fmt_eur(m['total_staked']), f"{m['n_bets']} giocate")
     with cols[1]: kpi_card('Totale incassato', fmt_eur(m['total_return']), f"Vinte: {m['won']}")
     with cols[2]: kpi_card('Utile betting', fmt_eur(m['betting_profit']), f"ROI {fmt_pct(m['roi_bet'])}", 'pos' if m['betting_profit'] >= 0 else 'neg')
     with cols[3]: kpi_card('Costi / abbonamenti', fmt_eur(m['total_costs']), f"{len(cy)} costi")
-    with cols[4]: kpi_card('Utile netto reale', fmt_eur(m['net_profit']), f"ROI netto {fmt_pct(m['roi_net'])}", 'pos' if m['net_profit'] >= 0 else 'neg')
+    with cols[4]: kpi_card('Risultato complessivo', fmt_eur(m['net_profit']), 'Betting - costi software', 'pos' if m['net_profit'] >= 0 else 'neg')
     with cols[5]: kpi_card('Quota media', f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-', 'Media giocate chiuse')
     with cols[6]: kpi_card('Hit rate', fmt_pct(m['hit']), f"{m['won']} vinte / {m['lost']} perse")
+
+    extra = st.columns(3)
+    with extra[0]:
+        kpi_card('Bankroll betting', fmt_eur(snapshot['total']), 'Costi software ESCLUSI')
+    with extra[1]:
+        kpi_card('Disponibile per giocare', fmt_eur(snapshot['available']),
+                 f"Impegnato in aperte: {fmt_eur(snapshot['locked'])}")
+    with extra[2]:
+        kpi_card('Max drawdown betting', fmt_eur(dd), 'Esclusi gli abbonamenti')
+    if year < date.today().year:
+        st.caption("I saldi storici usano la data della giocata: non essendo registrata "
+                   "la data di liquidazione, rappresentano una ricostruzione approssimata.")
 
     monthly_rows = []
     for n, lab in MONTHS:
         bm = by[pd.to_datetime(by['data'], errors='coerce').dt.month == n].copy()
         cm = cy[pd.to_datetime(cy['data'], errors='coerce').dt.month == n].copy()
         mm = metrics_for(bm, cm, 0)
-        monthly_rows.append({'Mese':lab,'Utile netto':mm['net_profit'],'Giocate':mm['n_bets'],'Quota media':mm['avg_odds']})
+        monthly_rows.append({
+            'Mese': lab,
+            'Utile betting': mm['betting_profit'],
+            'Costi software': mm['total_costs'],
+            'Utile netto': mm['net_profit'],
+            'Giocate': mm['n_bets'],
+            'Quota media': mm['avg_odds'],
+        })
     monthly_df = pd.DataFrame(monthly_rows)
 
     left, right = st.columns([1.6,1], gap='large')
     with left:
         st.subheader('Andamento utile netto')
-        chart_df = monthly_df.set_index('Mese')[['Utile netto']].cumsum()
+        chart_df = monthly_df.set_index('Mese')[['Utile betting', 'Costi software', 'Utile netto']].cumsum()
         st.line_chart(chart_df, height=320)
+        st.caption('Serie cumulative: costi mostrati separatamente e non detratti dal bankroll.')
     with right:
         st.subheader(f'Riepilogo anno {year}')
         summary = pd.DataFrame({
-            'Voce':['Capitale iniziale','Totale giocato','Totale incassato','Utile betting','Costi / abbonamenti','Utile netto reale','ROI betting','ROI netto','Quota media','Hit rate','Bankroll finale'],
-            'Valore':[fmt_eur(capital),fmt_eur(m['total_staked']),fmt_eur(m['total_return']),fmt_eur(m['betting_profit']),fmt_eur(m['total_costs']),fmt_eur(m['net_profit']),fmt_pct(m['roi_bet']),fmt_pct(m['roi_net']),f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-',fmt_pct(m['hit']),fmt_eur(m['bankroll'])]
+            'Voce':['Capitale iniziale','Totale giocato','Totale incassato','Utile betting','Costi software esterni','Risultato complessivo','ROI betting','Quota media','Hit rate','Cashout','Bankroll betting fine periodo','Disponibile (aperte escluse)'],
+            'Valore':[fmt_eur(capital),fmt_eur(m['total_staked']),fmt_eur(m['total_return']),fmt_eur(m['betting_profit']),fmt_eur(m['total_costs']),fmt_eur(m['net_profit']),fmt_pct(m['roi_bet']),f"{m['avg_odds']:.2f}" if m['avg_odds'] else '-',fmt_pct(m['hit']),str(m['cashouts']),fmt_eur(snapshot['total']),fmt_eur(snapshot['available'])]
         })
         st.dataframe(summary, hide_index=True, use_container_width=True, height=410)
 
@@ -656,9 +677,18 @@ if page == 'Riepilogo':
         for j in range(6):
             r = monthly_df.iloc[start+j]
             with rowcols[j]:
-                tone = 'kpi-pos' if r['Utile netto'] >= 0 else 'kpi-neg'
-                quota_txt = f"{float(r['Quota media']):.2f}" if float(r['Quota media'] or 0) > 0 else '-'
-                st.markdown(f'''<div class="month-card"><div class="month-name">{r['Mese']}</div><div class="month-profit {tone}">{fmt_eur(r['Utile netto'])}</div><div class="month-meta">{int(r['Giocate'])} giocate</div><div class="month-meta">Quota {quota_txt}</div></div>''', unsafe_allow_html=True)
+                tone = 'kpi-pos' if r['Utile betting'] >= 0 else 'kpi-neg'
+                st.markdown(
+                    f'''<div class="month-card"><div class="month-name">{r['Mese']}</div>
+                    <div class="month-profit {tone}">Betting {fmt_eur(r['Utile betting'])}</div>
+                    <div class="month-meta">Costi {fmt_eur(r['Costi software'])}</div>
+                    <div class="month-meta"><b>Netto {fmt_eur(r['Utile netto'])}</b></div>
+                    <div class="month-meta">{int(r['Giocate'])} giocate</div></div>''',
+                    unsafe_allow_html=True,
+                )
+    st.subheader('Performance per strategia')
+    st.caption('Gli abbonamenti non vengono assegnati a una strategia: questa tabella mostra il solo betting.')
+    st.dataframe(strategy_performance(by), hide_index=True, use_container_width=True)
 
 
 
@@ -676,13 +706,30 @@ elif page == 'Mese':
     with cols[1]: kpi_card('Incassato', fmt_eur(m['total_return']))
     with cols[2]: kpi_card('Utile betting', fmt_eur(m['betting_profit']), fmt_pct(m['roi_bet']), 'pos' if m['betting_profit']>=0 else 'neg')
     with cols[3]: kpi_card('Costi', fmt_eur(m['total_costs']))
-    with cols[4]: kpi_card('Utile netto', fmt_eur(m['net_profit']), fmt_pct(m['roi_net']), 'pos' if m['net_profit']>=0 else 'neg')
+    with cols[4]: kpi_card('Risultato complessivo', fmt_eur(m['net_profit']), 'Betting meno costi esterni', 'pos' if m['net_profit']>=0 else 'neg')
     with cols[5]: kpi_card('Hit rate', fmt_pct(m['hit']), f"Quota media {m['avg_odds']:.2f}" if m['avg_odds'] else 'Quota media -')
+    st.subheader('Performance delle strategie')
+    st.caption('Il ROI betting esclude i costi software. Lo storico non etichettato resta Non classificata.')
+    st.dataframe(strategy_performance(bm), hide_index=True, use_container_width=True)
+    stats_selections = selections_performance(bm)
+    if stats_selections['total']:
+        st.caption(
+            f"Multiple: {stats_selections['won']} selezioni vinte, "
+            f"{stats_selections['lost']} perse e {stats_selections['void']} void "
+            f"({stats_selections['total']} selezioni registrate). "
+            "Il conteggio non cambia il numero delle giocate."
+        )
     st.subheader('Giocate del mese')
-    if bm.empty: st.info('Nessuna giocata nel mese selezionato.')
+    if bm.empty:
+        st.info('Nessuna giocata nel mese selezionato.')
     else:
-        show = bm.sort_values('data', ascending=False).copy(); show['data'] = pd.to_datetime(show['data'], errors='coerce').dt.strftime('%d/%m/%Y')
-        st.dataframe(show[['data','descrizione','tipo','quota','stake','esito','ritorno','profitto','note']], hide_index=True, use_container_width=True)
+        show = enrich_bets(bm).sort_values('data', ascending=False).copy()
+        show['data'] = pd.to_datetime(show['data'], errors='coerce').dt.strftime('%d/%m/%Y')
+        st.dataframe(
+            show[['data','descrizione','strategia','tipo','quota','stake',
+                  'esito','ritorno','profitto','esito_1','esito_2','note_leggibili']],
+            hide_index=True, use_container_width=True,
+        )
     st.subheader('Costi del mese')
     if cm.empty: st.info('Nessun costo nel mese selezionato.')
     else:
