@@ -361,6 +361,8 @@ def normalize_bets(df):
     for c in ['quota','stake','ritorno','profitto','quota_1','quota_2']:
         df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0.0)
     df['id'] = pd.to_numeric(df['id'], errors='coerce').fillna(0).astype(int)
+    for column in ['descrizione','tipo','esito','note','evento_1','evento_2']:
+        df[column] = df[column].fillna('').astype(str)
     return df[BET_COLUMNS]
 
 def normalize_costs(df):
@@ -371,6 +373,8 @@ def normalize_costs(df):
     df['data'] = pd.to_datetime(df['data'], errors='coerce')
     df['importo'] = pd.to_numeric(df['importo'], errors='coerce').fillna(0.0)
     df['id'] = pd.to_numeric(df['id'], errors='coerce').fillna(0).astype(int)
+    for column in ['servizio','categoria','periodicita','note']:
+        df[column] = df[column].fillna('').astype(str)
     return df[COST_COLUMNS]
 
 def load_bets():
