@@ -210,7 +210,7 @@ class WriteSafetyTests(unittest.TestCase):
 class RouterPreviewTests(unittest.TestCase):
     def test_existing_app_now_uses_v2_as_default(self):
         router = SOURCE.with_name("Betting_Manager_v1_9_1_supabase_fix.py").read_text(encoding="utf-8")
-        self.assertIn("## BETTING MANAGER V2", router)
+        self.assertIn("## BETTRACK", router)
         self.assertNotIn("runpy.run_path", router)
         self.assertNotIn("V2 anteprima (sola lettura)", router)
 
