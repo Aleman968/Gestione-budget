@@ -3,6 +3,7 @@ import ast
 import pathlib
 import re
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
@@ -15,6 +16,7 @@ functions = {
     "split_bet_note", "pack_bet_note", "enrich_bets", "metrics_for",
     "bankroll_snapshot", "max_drawdown", "strategy_performance",
     "selections_performance", "_sb_insert", "_sb_update", "_sb_delete",
+    "_test_writes_active", "_require_test_writes",
     "_bet_payload", "_cost_payload",
 }
 constants = {"BET_COLUMNS", "COST_COLUMNS", "STRATEGIES", "LEG_RESULTS", "BET_META_PATTERN"}
@@ -27,7 +29,7 @@ for node in tree.body:
     ):
         nodes.append(node)
 
-env = {"pd": pd, "re": re}
+env = {"pd": pd, "re": re, "st": SimpleNamespace(secrets={})}
 exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(SOURCE), "exec"), env)
 
 
@@ -124,6 +126,21 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(env["metrics_for"](bets, pd.DataFrame(columns=["importo"]), 0)["n_bets"], 4)
 
 
+class ReadOnlyTests(unittest.TestCase):
+    def test_test_branch_is_read_only_without_opt_in(self):
+        old = env["st"]
+        env["st"] = SimpleNamespace(secrets={})
+        try:
+            self.assertFalse(env["_test_writes_active"]())
+            with self.assertRaises(RuntimeError):
+                env["_require_test_writes"]()
+            env["st"] = SimpleNamespace(secrets={"bm_v2_enable_writes": True})
+            self.assertTrue(env["_test_writes_active"]())
+            env["_require_test_writes"]()
+        finally:
+            env["st"] = old
+
+
 class WriteSafetyTests(unittest.TestCase):
     def setUp(self):
         self.requests = mock.Mock()
@@ -133,6 +150,7 @@ class WriteSafetyTests(unittest.TestCase):
             "_supabase_cfg": lambda: ("https://test.invalid", "not-a-real-key"),
             "_resolve_table": lambda logical: logical,
             "_sb_headers": lambda prefer=None: {"Prefer": prefer},
+            "_require_test_writes": lambda: None,
         }.items():
             self.old[name] = env.get(name)
             env[name] = value
